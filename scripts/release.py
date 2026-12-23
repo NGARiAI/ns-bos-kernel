@@ -75,6 +75,10 @@ KEY_TYPES = frozenset(
         "ssh-rsa",
     }
 )
+# ssh-keygen is looked up here and nowhere else, so a file named ssh-keygen in
+# the current directory or in a directory that PATH names does not run.
+# Where the system keeps it elsewhere, the operator links it into /usr/bin.
+TOOL_PATH = "/usr/bin:/bin"
 _SUM_LINE = re.compile(r"([0-9a-f]{64})  ([^\s/\\][^/\\]*)")
 _WHEEL_NAME = re.compile(r"ns_bos-(.+)-py3-none-any\.whl")
 
@@ -291,10 +295,12 @@ def key_fingerprint(blob: bytes) -> str:
 
 
 def _check_signature(data: bytes, sig: Path, keytype: str, blob: bytes) -> None:
-    tool = shutil.which("ssh-keygen")
+    tool = shutil.which("ssh-keygen", path=TOOL_PATH)
     if tool is None:
         raise ReleaseError(
-            "ssh-keygen not found (Debian and Ubuntu package: openssh-client)"
+            f"ssh-keygen not found in {TOOL_PATH} (Debian and Ubuntu package: "
+            "openssh-client). No other directory is searched: where it is "
+            "installed elsewhere, link the ssh-keygen you trust into /usr/bin."
         )
     key = base64.b64encode(blob).decode()
     with tempfile.TemporaryDirectory() as tmp:

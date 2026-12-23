@@ -1,0 +1,555 @@
+{
+  "spdxVersion": "SPDX-2.3",
+  "dataLicense": "CC0-1.0",
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "name": "ns-bos-console-ui",
+  "documentNamespace": "https://ngari.xyz/ns-bos-console-ui/5628e7a8-cd2b-48b6-bd7a-a112fe6309ce",
+  "creationInfo": {
+    "created": "2026-12-17T17:56:38Z",
+    "creators": [
+      "Tool: scripts/sbom.py",
+      "Organization: Bison Venture Partners LLC dba NGARI"
+    ]
+  },
+  "packages": [
+    {
+      "SPDXID": "SPDXRef-PACKAGE--internationalized-date",
+      "name": "@internationalized/date",
+      "versionInfo": "3.12.4",
+      "supplier": "NOASSERTION",
+      "downloadLocation": "https://registry.npmjs.org/@internationalized/date/-/date-3.12.4.tgz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "Apache-2.0",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA512",
+          "checksumValue": "3357449f87355351ec4a569547cba966d4aabd7ad39070dfbf5f07d35b82489ca354b0f19c1477f2ffdf33179c9a5c17291e22f4779972681000f13a03e68625"
+        }
+      ],
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:npm/%40internationalized/date@3.12.4"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-PACKAGE--internationalized-number",
+      "name": "@internationalized/number",
+      "versionInfo": "3.6.10",
+      "supplier": "NOASSERTION",
+      "downloadLocation": "https://registry.npmjs.org/@internationalized/number/-/number-3.6.10.tgz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "Apache-2.0",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA512",
+          "checksumValue": "dcefcbc5bf86568b525a81e70dd000324d44646bce35aee100aafe60208cb128e97db0a0d19ed8c7542b42e79309f251fae9da20143ec89aab379dd634fc327c"
+        }
+      ],
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:npm/%40internationalized/number@3.6.10"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-PACKAGE--internationalized-string",
+      "name": "@internationalized/string",
+      "versionInfo": "3.2.10",
+      "supplier": "NOASSERTION",
+      "downloadLocation": "https://registry.npmjs.org/@internationalized/string/-/string-3.2.10.tgz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "Apache-2.0",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA512",
+          "checksumValue": "3c3c7afffbc74a94671dfc6a32ab68d75cd0be1b1a53be0ede62afd85ff47a270665c97d34b8d098695b1f3fcbb09879b4b2a9e00e0bed9553ccdd7f326313bc"
+        }
+      ],
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:npm/%40internationalized/string@3.2.10"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-PACKAGE--react-types-shared",
+      "name": "@react-types/shared",
+      "versionInfo": "3.37.1",
+      "supplier": "NOASSERTION",
+      "downloadLocation": "https://registry.npmjs.org/@react-types/shared/-/shared-3.37.1.tgz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "Apache-2.0",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA512",
+          "checksumValue": "0cb366a51497c7df83f5cefacafc128862af421152a42fa32a90d6d446fa31207d8b234a61560c14f863578bd157ab3ce211f18f1fc23214957a0d19f2a97b34"
+        }
+      ],
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:npm/%40react-types/shared@3.37.1"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-PACKAGE--swc-helpers",
+      "name": "@swc/helpers",
+      "versionInfo": "0.5.24",
+      "supplier": "NOASSERTION",
+      "downloadLocation": "https://registry.npmjs.org/@swc/helpers/-/helpers-0.5.24.tgz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "Apache-2.0",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA512",
+          "checksumValue": "ead717a38900f078063bb01599ac01e7b4588bfa6204f6151d570ee9d5e35fe499c3c1a81e68b6eb6b29e2fd876b690d3fd0b1f38a9e8b6ef24fe7e34b597182"
+        }
+      ],
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:npm/%40swc/helpers@0.5.24"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-PACKAGE-aria-hidden",
+      "name": "aria-hidden",
+      "versionInfo": "1.2.6",
+      "supplier": "NOASSERTION",
+      "downloadLocation": "https://registry.npmjs.org/aria-hidden/-/aria-hidden-1.2.6.tgz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "MIT",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA512",
+          "checksumValue": "8a4dd9802f5d63f95855533ef8e212b1a6037a0d6d6f456d3f9b8bde8ba1d64a0639a50c0cfa5b1487a2e099058a659414f9fdd2c6cc34c5d000854e96760a24"
+        }
+      ],
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:npm/aria-hidden@1.2.6"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-PACKAGE-client-only",
+      "name": "client-only",
+      "versionInfo": "0.0.1",
+      "supplier": "NOASSERTION",
+      "downloadLocation": "https://registry.npmjs.org/client-only/-/client-only-0.0.1.tgz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "MIT",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA512",
+          "checksumValue": "215dcebb48d233366b777a59e3c9cb913f4303b020d699cfcda8908695bb73745b72aab3bf3cd5bbe2fc81fa8ca7ff08336310b528aa682c6badc7eef08f2b30"
+        }
+      ],
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:npm/client-only@0.0.1"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-PACKAGE-clsx",
+      "name": "clsx",
+      "versionInfo": "2.1.1",
+      "supplier": "NOASSERTION",
+      "downloadLocation": "https://registry.npmjs.org/clsx/-/clsx-2.1.1.tgz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "MIT",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA512",
+          "checksumValue": "7989b441606d52b0566561b4777f3a386030d7a67df793e2395a3607b6e35926c779d1a5e5ed1959aabae6438681448d7ac1080e407d2126d383f24af5d84264"
+        }
+      ],
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:npm/clsx@2.1.1"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-PACKAGE-react",
+      "name": "react",
+      "versionInfo": "19.3.1",
+      "supplier": "NOASSERTION",
+      "downloadLocation": "https://registry.npmjs.org/react/-/react-19.3.1.tgz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "MIT",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA512",
+          "checksumValue": "40d85676dee7ae05565901b9f10b86b004778efdc76dee266f8bf3ef0d9cb271dabdc89926075ad423cd6a5745e9e571bfdd2e7778d45e92a51cbebd80edfccb"
+        }
+      ],
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:npm/react@19.3.1"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-PACKAGE-react-aria",
+      "name": "react-aria",
+      "versionInfo": "3.54.0",
+      "supplier": "NOASSERTION",
+      "downloadLocation": "https://registry.npmjs.org/react-aria/-/react-aria-3.54.0.tgz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "Apache-2.0",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA512",
+          "checksumValue": "8bced418d25b9ada36673d993715aa9d4d5a8ee477dcae058b1c5a60697f05b925b81965963d31461cf84ba174f8de7ce3a3536ce36ab85d0ecad21a05e19024"
+        }
+      ],
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:npm/react-aria@3.54.0"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-PACKAGE-react-aria-components",
+      "name": "react-aria-components",
+      "versionInfo": "1.23.0",
+      "supplier": "NOASSERTION",
+      "downloadLocation": "https://registry.npmjs.org/react-aria-components/-/react-aria-components-1.23.0.tgz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "Apache-2.0",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA512",
+          "checksumValue": "97f188d2965a96f41dd9ce82c224c753425e4e0fb72d600e5268fbe9c53e02cb97d2cbb5002b6cf4df090e130da0af498a0a394a12b6a6b69dc4dc284e74d656"
+        }
+      ],
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:npm/react-aria-components@1.23.0"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-PACKAGE-react-dom",
+      "name": "react-dom",
+      "versionInfo": "19.3.1",
+      "supplier": "NOASSERTION",
+      "downloadLocation": "https://registry.npmjs.org/react-dom/-/react-dom-19.3.1.tgz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "MIT",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA512",
+          "checksumValue": "6346c0473e77961102d4d302012b34fe3f9f681ff3aaddd1f21a6f8357bcfbad59549e142f451d0b87016d77d931c22e86b7e07882d32def9978109abd03ed29"
+        }
+      ],
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:npm/react-dom@19.3.1"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-PACKAGE-react-stately",
+      "name": "react-stately",
+      "versionInfo": "3.52.0",
+      "supplier": "NOASSERTION",
+      "downloadLocation": "https://registry.npmjs.org/react-stately/-/react-stately-3.52.0.tgz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "Apache-2.0",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA512",
+          "checksumValue": "42e6e2df55c1fb4f1395fa476371fd53b49219339c0a2c6f5dc9b616c32127365d620243915a0400e18fad5aa0a7e3d7dce864da1dd659a4f2497ec7ca18d6e5"
+        }
+      ],
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:npm/react-stately@3.52.0"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-PACKAGE-scheduler",
+      "name": "scheduler",
+      "versionInfo": "0.28.0",
+      "supplier": "NOASSERTION",
+      "downloadLocation": "https://registry.npmjs.org/scheduler/-/scheduler-0.28.0.tgz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "MIT",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA512",
+          "checksumValue": "8eea2b7c2988908c3cb53fa9e415d29ba3c98d017fc9c11898acb3511088b7f45a64884bf8fba56d0f58bb6cf51dd3890dda834e5c40d7ec4a0661d726c73303"
+        }
+      ],
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:npm/scheduler@0.28.0"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-PACKAGE-tailwindcss",
+      "name": "tailwindcss",
+      "versionInfo": "4.3.5",
+      "supplier": "NOASSERTION",
+      "downloadLocation": "https://registry.npmjs.org/tailwindcss/-/tailwindcss-4.3.5.tgz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "MIT",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA512",
+          "checksumValue": "15c424f41b9f7e610724fd86d17981d92a6553568b4c8ee3d3b2ae9e4f94ef8372f978963adcd7cfd6ae8c567f6af9edc357b670ebffdcf920cdf950ee05f6bd"
+        }
+      ],
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:npm/tailwindcss@4.3.5"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-PACKAGE-tslib",
+      "name": "tslib",
+      "versionInfo": "2.9.1",
+      "supplier": "NOASSERTION",
+      "downloadLocation": "https://registry.npmjs.org/tslib/-/tslib-2.9.1.tgz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "0BSD",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA512",
+          "checksumValue": "6b8531f552ae20c1ec392ec435b12aea12b66466084f6ed1b65d04e1e0fd2aac3184a89078c644ffdc5bdc8758c166923b220140b1318508170d3628882c6758"
+        }
+      ],
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:npm/tslib@2.9.1"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-PACKAGE-use-sync-external-store",
+      "name": "use-sync-external-store",
+      "versionInfo": "1.7.0",
+      "supplier": "NOASSERTION",
+      "downloadLocation": "https://registry.npmjs.org/use-sync-external-store/-/use-sync-external-store-1.7.0.tgz",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "MIT",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA512",
+          "checksumValue": "e8bf847a280731085d6883cd20550ac1f5894b058543c8096c9d832ceb39b0321e813c11f5f471be7337b9c8872a3219845cfe280bf67a6856311bc398c718f0"
+        }
+      ],
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:npm/use-sync-external-store@1.7.0"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-FONT-atkinson-hyperlegible-next",
+      "name": "atkinson-hyperlegible-next.woff2",
+      "versionInfo": "7925f50f649b3813257faf2f4c0b381011f434f1",
+      "supplier": "NOASSERTION",
+      "downloadLocation": "git+https://github.com/googlefonts/atkinson-hyperlegible-next@7925f50f649b3813257faf2f4c0b381011f434f1",
+      "filesAnalyzed": false,
+      "licenseConcluded": "OFL-1.1",
+      "licenseDeclared": "OFL-1.1",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "abde1ad5cf78b9ac575ef90d991f2e9101eb0b3b6668bde9a00e2e1e27d99afd"
+        }
+      ]
+    },
+    {
+      "SPDXID": "SPDXRef-FONT-atkinson-hyperlegible-mono",
+      "name": "atkinson-hyperlegible-mono.woff2",
+      "versionInfo": "154d50362016cc3e873eb21d242cd0772384c8f9",
+      "supplier": "NOASSERTION",
+      "downloadLocation": "git+https://github.com/googlefonts/atkinson-hyperlegible-next-mono@154d50362016cc3e873eb21d242cd0772384c8f9",
+      "filesAnalyzed": false,
+      "licenseConcluded": "OFL-1.1",
+      "licenseDeclared": "OFL-1.1",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "4cf41c5cacdb2e98311929f3a482e95b2299ca34e6f389e8968a9075e355d58a"
+        }
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-PACKAGE--internationalized-date"
+    },
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-PACKAGE--internationalized-number"
+    },
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-PACKAGE--internationalized-string"
+    },
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-PACKAGE--react-types-shared"
+    },
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-PACKAGE--swc-helpers"
+    },
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-PACKAGE-aria-hidden"
+    },
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-PACKAGE-client-only"
+    },
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-PACKAGE-clsx"
+    },
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-PACKAGE-react"
+    },
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-PACKAGE-react-aria"
+    },
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-PACKAGE-react-aria-components"
+    },
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-PACKAGE-react-dom"
+    },
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-PACKAGE-react-stately"
+    },
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-PACKAGE-scheduler"
+    },
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-PACKAGE-tailwindcss"
+    },
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-PACKAGE-tslib"
+    },
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-PACKAGE-use-sync-external-store"
+    },
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-FONT-atkinson-hyperlegible-next"
+    },
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-FONT-atkinson-hyperlegible-mono"
+    }
+  ]
+}

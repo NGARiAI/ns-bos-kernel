@@ -4,6 +4,7 @@
 bandit
 build
 pip-audit
+playwright
 pre-commit
 pytest
 pytest-cov

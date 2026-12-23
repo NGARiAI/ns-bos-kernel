@@ -13,10 +13,13 @@ Thumbs.db
 *.egg-info/
 dist/
 build/
+.venv
 .venv/
+.venv-console/
 venv/
 .coverage
 .coverage.*
 coverage.xml
 htmlcov/
 .tools/
+ui/console/node_modules/

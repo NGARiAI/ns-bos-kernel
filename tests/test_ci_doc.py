@@ -27,7 +27,7 @@ def _triggers(workflow: dict) -> dict:
 
 def _make_targets(job: dict) -> set[str]:
     runs = " ".join(step.get("run", "") for step in job.get("steps", []))
-    return set(re.findall(r"\bmake ([a-z][a-z-]*)", runs))
+    return set(re.findall(r"\bmake ([a-z][a-z0-9-]*)", runs))
 
 
 # CI.md's job table names a job by its display name; these are the job ids.
@@ -45,7 +45,7 @@ def _job_table() -> dict[str, set[str]]:
     part = DOC.split("## Jobs", 1)[1].split("\n## ", 1)[0]
     rows = re.findall(r"^\| ([^|]+?) \| ([^|]+?) \|", part, re.MULTILINE)
     return {
-        label: set(re.findall(r"`([a-z-]+)`", targets))
+        label: set(re.findall(r"`([a-z][a-z0-9-]*)`", targets))
         for label, targets in rows
         if label not in ("Job", "-----")
     }
@@ -162,8 +162,11 @@ def test_local_use_matches_the_makefile():
         *(_make_targets(j) for j in _workflow("ci.yml")["jobs"].values())
     )
     # make ci runs every CI target except build, plus test-sandbox, which
-    # CI covers inside cov with NGARI_REQUIRE_BWRAP=1.
-    assert in_ci_workflow - ci == {"build"}
+    # CI covers inside cov with NGARI_REQUIRE_BWRAP=1. The browser target
+    # downloads Chromium, so make ci leaves it out: a run with
+    # PLAYWRIGHT_BROWSERS_PATH set runs those tests inside cov. test-root
+    # refuses to run unless the user is root, so make ci leaves it out too.
+    assert in_ci_workflow - ci == {"build", "browser", "test-root"}
     assert ci - in_ci_workflow == {"test-sandbox"}
     assert (
         "`make build`, which needs a clean tree and so is not part of `make ci`"
@@ -174,3 +177,46 @@ def test_local_use_matches_the_makefile():
     assert re.search(
         r"^test-sandbox:.*\n\tNGARI_REQUIRE_BWRAP=1 ", MAKEFILE, re.MULTILINE
     )
+
+
+# A test file holds a root-only skip when it defines one of the repository's
+# root helpers, skips for want of root, or skips where a cgroup or the
+# append-only flag cannot be made.
+ROOT_SKIP = re.compile(
+    r"def _(?:real|host)_root\b"
+    r"|skipif\(\s*os\.gete?uid\(\) != 0"
+    r"|gete?uid\(\) != 0:\s*\n\s*pytest\.skip"
+    r"|cannot create a cgroup here"
+    r"|append-only flag cannot be set here"
+)
+
+
+def _root_tests() -> set[str]:
+    listed = re.search(r"^ROOT_TESTS :=((?:.*\\\n)*.*)$", MAKEFILE, re.MULTILINE)
+    return set(listed.group(1).replace("\\\n", " ").split())
+
+
+def test_root_tests_names_every_test_file_that_skips_without_root():
+    holding = {
+        f"tests/{path.name}"
+        for path in (ROOT / "tests").glob("test_*.py")
+        if path.name != Path(__file__).name and ROOT_SKIP.search(path.read_text())
+    }
+    assert holding
+    assert holding - _root_tests() == set()
+
+
+def test_root_tests_names_only_files_that_exist_and_hold_a_root_skip():
+    for name in _root_tests():
+        path = ROOT / name
+        assert path.is_file(), name
+        assert ROOT_SKIP.search(path.read_text()), name
+
+
+def test_the_test_job_runs_test_root_last_on_py313_under_sudo():
+    steps = _workflow("ci.yml")["jobs"]["test"]["steps"]
+    last = steps[-1]
+    assert last["if"] == "matrix.python == '3.13'"
+    assert "sudo " in last["run"] and "make test-root PYTHON=python" in last["run"]
+    assert sum("test-root" in s.get("run", "") for s in steps) == 1
+    assert "`test-root`" in DOC

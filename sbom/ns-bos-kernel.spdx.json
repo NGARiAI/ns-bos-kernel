@@ -3,9 +3,9 @@
   "dataLicense": "CC0-1.0",
   "SPDXID": "SPDXRef-DOCUMENT",
   "name": "ns-bos-kernel",
-  "documentNamespace": "https://ngari.xyz/ns-bos-kernel/f7965391-f3a6-4130-8ad9-06279c92d2be",
+  "documentNamespace": "https://ngari.xyz/ns-bos-kernel/ca443520-8db1-4874-bab8-5196761af616",
   "creationInfo": {
-    "created": "2026-11-14T18:33:28Z",
+    "created": "2026-11-21T00:32:49Z",
     "creators": [
       "Tool: scripts/sbom.py",
       "Organization: Bison Venture Partners LLC dba NGARI"
@@ -1453,6 +1453,34 @@
       ]
     },
     {
+      "SPDXID": "SPDXRef-PACKAGE-typing-extensions",
+      "name": "typing-extensions",
+      "versionInfo": "4.16.0",
+      "supplier": "NOASSERTION",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "NOASSERTION",
+      "copyrightText": "NOASSERTION",
+      "checksums": [
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8"
+        },
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5"
+        }
+      ],
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:pypi/typing-extensions@4.16.0"
+        }
+      ]
+    },
+    {
       "SPDXID": "SPDXRef-PACKAGE-urllib3",
       "name": "urllib3",
       "versionInfo": "2.8.0",
@@ -1521,6 +1549,11 @@
       "spdxElementId": "SPDXRef-DOCUMENT",
       "relationshipType": "DESCRIBES",
       "relatedSpdxElement": "SPDXRef-PACKAGE-requests"
+    },
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-PACKAGE-typing-extensions"
     },
     {
       "spdxElementId": "SPDXRef-DOCUMENT",
