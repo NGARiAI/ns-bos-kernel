@@ -50,7 +50,7 @@ class FakeKernel:
         }  # fmt: skip
         return {
             "hardware": hw,
-            "agents": {"agents": 6},
+            "agents": {"agents": 6, "sponsored": 4},
             "fleet": {"total_nodes": 1},
             "data_sovereignty": {"data_sovereignty": "enforced"},
         }
@@ -244,7 +244,9 @@ def test_help_prints_the_usage_and_starts_nothing(tmp_path, monkeypatch, capsys,
         kernel_mod.main([flag])
     assert caught.value.code == 0
     out = capsys.readouterr().out
-    assert out.startswith("usage: ns-bos [keys | audit | state | records | agents]")
+    assert out.startswith(
+        "usage: ns-bos [keys | audit | state | records | agents | gateway | models | posture | aibom | intake | changes | console]"
+    )
     assert built == [] and not (tmp_path / "data").exists()
 
 
@@ -253,7 +255,20 @@ def test_the_usage_names_every_command_main_runs():
     import re
 
     dispatched = re.findall(r'if args\[:1\] == \["(\w+)"\]:', source)
-    assert sorted(dispatched) == ["agents", "audit", "keys", "records", "state"]
+    assert sorted(dispatched) == [
+        "agents",
+        "aibom",
+        "audit",
+        "changes",
+        "console",
+        "gateway",
+        "intake",
+        "keys",
+        "models",
+        "posture",
+        "records",
+        "state",
+    ]
     for command in dispatched:
         assert f"\n  {command} " in kernel_mod.USAGE
 
@@ -685,3 +700,70 @@ def test_a_signal_as_the_handlers_are_installed_is_a_clean_stop(
                 handler.close()
     assert sent and restored == (mine, mine)
     assert started == []  # stopped before it started: nothing to record
+
+
+def test_a_run_under_umask_002_drops_group_write_and_a_second_load_of_core_tools_passes(
+    tmp_path,
+):
+    """main() takes group and other write out of the umask, so the cache that
+    an import from core/tools writes is closed and a later start accepts the
+    tree."""
+    import stat
+
+    tools = tmp_path / "app" / "core" / "tools"
+    tools.mkdir(parents=True)
+    (tools / "dispatch.py").write_text(
+        "from . import helper\n"
+        "def dispatch_tool_calls(calls):\n    return [helper.VALUE]\n"
+    )
+    (tools / "helper.py").write_text("VALUE = 1\n")
+    script = tmp_path / "run.py"
+    script.write_text(
+        "import os, stat, sys\n"
+        "os.umask(0o002)\n"
+        "import core.kernel as kernel\n"
+        "from core.kernel import inference\n"
+        "try:\n"
+        "    kernel.main(['no-such-command'])\n"
+        "except SystemExit:\n"
+        "    pass\n"
+        "print(oct(os.umask(0o022)))\n"
+        "app = sys.argv[1]\n"
+        "inference.__file__ = app + '/core/kernel/inference/__init__.py'\n"
+        "first = inference._legacy_dispatch()\n"
+        "cache = app + '/core/tools/__pycache__'\n"
+        "print(oct(stat.S_IMODE(os.stat(cache).st_mode)))\n"
+        "for key in [k for k in sys.modules if k.startswith('core.tools')]:\n"
+        "    del sys.modules[key]\n"
+        "second = inference._legacy_dispatch()\n"
+        "print(callable(first), callable(second))\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    done = subprocess.run(
+        [sys.executable, str(script), str(tmp_path / "app")],
+        cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=120,
+        check=False,
+    )  # fmt: skip
+    assert done.returncode == 0, done.stderr
+    umask, cache_mode, loaded = done.stdout.split("\n")[-4:-1]
+    assert int(umask, 8) & 0o022 == 0o022
+    assert int(cache_mode, 8) & 0o022 == 0
+    assert loaded == "True True"
+    assert (
+        not stat.S_IMODE((tmp_path / "app" / "core" / "tools").stat().st_mode) & 0o022
+    )
+
+
+def test_the_umask_is_never_looser_than_the_run_keeps_while_it_is_changed(monkeypatch):
+    seen = []
+    real = os.umask
+
+    def umask(mask):
+        seen.append(mask)
+        return real(mask)
+
+    monkeypatch.setattr(os, "umask", umask)
+    with pytest.raises(SystemExit):
+        kernel_mod.main(["no-such-command"])
+    assert seen[0] == 0o077
