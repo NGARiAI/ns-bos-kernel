@@ -1,0 +1,13 @@
+[Unit]
+Description=NS-BOS management console listener
+
+[Socket]
+ListenStream=127.0.0.1:9443
+Accept=no
+FreeBind=no
+Backlog=32
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+
+[Install]
+WantedBy=sockets.target
