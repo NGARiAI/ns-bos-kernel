@@ -432,9 +432,10 @@ def test_a_tpm_sealed_master_key_covers_agent_state(soft_tpm, tmp_path, monkeypa
 
     monkeypatch.setenv("NGARI_KEY_PROVIDER", "tpm2")
     monkeypatch.setenv("NGARI_TPM_TCTI", soft_tpm)
+    keys = tmp_path / "sovereign" / "keys"
+    TPMKeyProvider(keys, tcti=soft_tpm).load_or_create()
     kernel = _boot(tmp_path, monkeypatch)
     agent_id, _ = _fill(kernel)
-    keys = tmp_path / "sovereign" / "keys"
     assert sorted(p.name for p in keys.iterdir()) == ["master.key.sealed"]
     cipher = StateCipher(TPMKeyProvider(keys, tcti=soft_tpm).unseal())
     sealed = _envelope(tmp_path / "agents" / "registry" / "registry.json")

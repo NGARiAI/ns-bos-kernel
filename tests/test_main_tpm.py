@@ -78,19 +78,43 @@ def _keys(data_dir) -> dict:
     return {p.name: p.read_bytes() for p in keys.iterdir()} if keys.is_dir() else {}
 
 
-def test_the_kernel_runs_on_a_sealed_key_and_keeps_its_data(soft_tpm, tmp_path):
+def _seal_master_key(data_dir, tcti) -> None:
+    """One master key sealed for the store before the kernel starts it: the
+    kernel then takes it as a store on a sealed master key."""
+    from core.kernel.data_plane.tpm import TPMKeyProvider
+
+    TPMKeyProvider(Path(data_dir) / "sovereign" / "keys", tcti=tcti).load_or_create()
+
+
+# The key files of a store the kernel made at its first start, and of one
+# on a sealed master key; the first of each is the sealed file.
+NEW = ["kek.sealed", "keystore.json", ".lock"]
+ON_A_MASTER_KEY = ["master.key.sealed"]
+
+
+@pytest.fixture(params=["new", "on a master key"])
+def files(request, soft_tpm, tmp_path):
+    if request.param == "new":
+        return NEW
+    _seal_master_key(tmp_path / "data", soft_tpm)
+    return ON_A_MASTER_KEY
+
+
+def test_the_kernel_runs_on_a_sealed_key_and_keeps_its_data(files, soft_tpm, tmp_path):
     data_dir = tmp_path / "data"
+    sealed_before = _keys(data_dir)  # the sealed master key, where one was made
     first = _boot_and_stop(data_dir, soft_tpm)
     assert "Traceback" not in first
     keys = _keys(data_dir)
-    assert list(keys) == ["master.key.sealed"]
-    assert (
-        data_dir / "sovereign" / "keys" / "master.key.sealed"
-    ).stat().st_mode & 0o777 == 0o600
+    assert sorted(keys) == sorted(files)
+    assert sealed_before.items() <= keys.items()
+    for name in set(files) - {".lock"}:
+        mode = (data_dir / "sovereign" / "keys" / name).stat().st_mode & 0o777
+        assert mode == 0o600
 
     second = _boot_and_stop(data_dir, soft_tpm)
     assert "Traceback" not in second
-    assert _keys(data_dir) == keys  # the same sealed key, not a new one
+    assert _keys(data_dir) == keys  # the same keys, not new ones
 
     from core.kernel.data_plane import SovereignDataPlane
     from core.kernel.data_plane.tpm import TPMKeyProvider
@@ -101,6 +125,10 @@ def test_the_kernel_runs_on_a_sealed_key_and_keeps_its_data(soft_tpm, tmp_path):
     starts = [e for e in plane.get_audit_log(10**6) if e["action"] == "key_provider"]
     assert [e["resource"] for e in starts] == ["tpm2", "tpm2", "tpm2"]
     assert plane.verify_audit_integrity()
+    made = [e for e in plane.get_audit_log(10**6) if e["action"] == "keystore_change"]
+    assert [e["details"]["reason"] for e in made] == (
+        ["created"] if files is NEW else []
+    )
 
 
 def test_an_unreachable_tpm_stops_the_kernel_and_creates_no_key(tmp_path):
@@ -109,7 +137,7 @@ def test_an_unreachable_tpm_stops_the_kernel_and_creates_no_key(tmp_path):
     output = _refused(data_dir, f"device:{missing}")
     assert "Cannot start:" in output
     assert f"{missing} does not exist" in output
-    assert _keys(data_dir) == {}
+    assert _keys(data_dir) in ({}, {".lock": b""})  # no key, sealed or not
 
 
 def test_a_plaintext_key_with_nothing_sealed_is_never_replaced(soft_tpm, tmp_path):
@@ -126,10 +154,10 @@ def test_a_plaintext_key_with_nothing_sealed_is_never_replaced(soft_tpm, tmp_pat
     assert _keys(data_dir) == before
 
 
-def test_a_tampered_sealed_key_stops_the_kernel_and_is_kept(soft_tpm, tmp_path):
+def test_a_tampered_sealed_key_stops_the_kernel_and_is_kept(files, soft_tpm, tmp_path):
     data_dir = tmp_path / "data"
     _boot_and_stop(data_dir, soft_tpm)
-    sealed = data_dir / "sovereign" / "keys" / "master.key.sealed"
+    sealed = data_dir / "sovereign" / "keys" / files[0]
     blob = json.loads(sealed.read_text())
     priv = bytearray(base64.b64decode(blob["priv"]))
     priv[-1] ^= 0x01
@@ -141,11 +169,39 @@ def test_a_tampered_sealed_key_stops_the_kernel_and_is_kept(soft_tpm, tmp_path):
     assert _keys(data_dir) == before
 
 
-def test_a_sealed_key_from_another_tpm_stops_the_kernel(soft_tpm, other_tpm, tmp_path):
+def test_a_sealed_key_from_another_tpm_stops_the_kernel(
+    files, soft_tpm, other_tpm, tmp_path
+):
     data_dir = tmp_path / "data"
     _boot_and_stop(data_dir, soft_tpm)
     before = _keys(data_dir)
+    assert sorted(before) == sorted(files)
     output = _refused(data_dir, other_tpm)
     assert "sealed under a different TPM owner hierarchy" in output
     assert "restore it from a recovery bundle" in output
     assert _keys(data_dir) == before
+
+
+def test_a_first_start_killed_before_its_keystore_is_in_place_is_finished(
+    soft_tpm, tmp_path
+):
+    """The kernel itself, killed with what a first start leaves half made
+    on the disk, starts again on the keys that start made."""
+    from core.kernel.data_plane import keystore
+    from core.kernel.data_plane.tpm import FIRST_NAME, TPMKeyProvider
+
+    data_dir = tmp_path / "data"
+    keys = data_dir / "sovereign" / "keys"
+    provider = TPMKeyProvider(keys, tcti=soft_tpm)
+    kek = keystore.new_kek()
+    provider.kek_holder().seal(base64.urlsafe_b64encode(kek))
+    left = keystore.dump(
+        keystore.create(keystore.make_key(p) for p in keystore.PURPOSES), kek
+    )
+    (keys / FIRST_NAME).write_bytes(left)
+    sealed = (keys / "kek.sealed").read_bytes()
+    _boot_and_stop(data_dir, soft_tpm)
+    assert _keys(data_dir) == {
+        "kek.sealed": sealed, "keystore.json": left, ".lock": b"",
+    }  # fmt: skip
+    _boot_and_stop(data_dir, soft_tpm)
