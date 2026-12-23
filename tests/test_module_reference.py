@@ -21,7 +21,7 @@ DOC = (KERNEL / "README.md").read_text()
 QUOTED = [
     "# SandboxResult: exit_code, stdout, stderr, elapsed_seconds, truncated, error",
     "mgr.get_status()  # → {available_engines: [...], registered_models: n, ...}",
-    "(`restricted` 36 syscalls / `strict` 54)",
+    "(`restricted` 48 syscalls / `strict` 66)",
     "| Jetson AGX Orin | `JetsonHAL` | Ollama (native) | Active | Local only |",
     "| Cloud VM | `X86HAL`* | vLLM | Active | Local only |",
     "**States:** INITIALIZING → RUNNING → IDLE → PAUSED → ERROR → TERMINATED",

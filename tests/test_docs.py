@@ -16,6 +16,16 @@ from core.kernel.data_plane.keys_cli import cli
 DOC_DIR = Path(__file__).resolve().parent.parent / "docs"
 DOC = (DOC_DIR / "KEY_PROVIDERS.md").read_text()
 
+_DOC_ROW = re.compile(
+    r"^\| (?:`(?P<plain>[^`]+)`|\[`(?P<label>[^`]+)`\]\((?P=label)\)) \|",
+    re.MULTILINE,
+)
+
+
+def _doc_rows(text):
+    """Paths in a README documentation table: `path` or [`path`](path)."""
+    return [m["plain"] or m["label"] for m in _DOC_ROW.finditer(text)]
+
 
 def test_every_setting_is_documented_with_its_default():
     rows = {
@@ -48,9 +58,17 @@ def test_every_provider_and_keys_command_is_documented():
 
 
 def test_recovery_parameters_match_the_code():
-    assert recovery.SCRYPT_N == 2**15
-    assert "N=2^15, r=8, p=1" in DOC
-    assert (recovery.SCRYPT_R, recovery.SCRYPT_P) == (8, 1)
+    assert recovery.PBKDF2_NAME == "pbkdf2-hmac-sha256"
+    assert f"PBKDF2-HMAC-SHA256 with {recovery.PBKDF2_ITERATIONS:,} iterations" in DOC
+    assert f"a {recovery.SALT_BYTES}-byte random\nsalt" in DOC
+    assert (
+        f"({recovery.PBKDF2_MIN_ITERATIONS:,} to\n{recovery.PBKDF2_MAX_ITERATIONS:,})"
+        in DOC
+    )
+    assert f"This is format version {recovery.FORMAT_VERSION}." in DOC
+    assert (
+        f"Format version {recovery.SCRYPT_VERSION} derived the key with scrypt" in DOC
+    )
     assert f"at least {recovery.MIN_PASSPHRASE} characters" in DOC
 
 
@@ -146,7 +164,7 @@ def _keyless_rewrite(log):
     out, prev = [], "0" * 64
     for line in log.read_text().splitlines():
         entry = json.loads(line)
-        if entry["action"] == "key_provider":
+        if entry["action"] in ("key_provider", "command_entries_keyed"):
             continue
         entry.pop("mac", None)
         entry["prev_hash"] = prev
@@ -162,7 +180,21 @@ def _false_attestation(log):
     append_audit(log, LEGACY_HISTORY, "operator", "audit", details, _mac_key_of(log))
 
 
+def _keyless_command(log):
+    """A role change with no MAC after the marker, written the way a person
+    with a hand on the file writes it."""
+    from core.kernel.data_plane import _last_entry, _write_entry
+
+    with open(log, "a+b") as f:
+        prev = _last_entry(f)[1]
+        _write_entry(
+            f, prev, "roles_changed", "x", "jdoe", {"from": [], "to": ["admin"]}, None
+        )
+
+
 DAMAGE = {
+    "keyless command": _keyless_command,
+    "marker unkeyed": lambda log: _rewrite(log, 1, lambda e: e.pop("mac")),
     "unreadable": lambda log: log.write_text(log.read_text() + "not json\n"),
     "keyless rewrite": _keyless_rewrite,
     "false attestation": _false_attestation,
@@ -191,7 +223,7 @@ def test_every_audit_failure_is_documented_and_every_documented_one_happens(
     from core.kernel.data_plane import audit_anchor
 
     anchor.write_text(json.dumps(audit_anchor(audited)))
-    _drop_line(audited, 3)
+    _drop_line(audited, 4)
     produced.append(_verify(tmp_path, capsys, "--anchor", str(anchor))[1])
     audited.write_text(clean)
     anchor.write_text(json.dumps({"entries": 2, "tail": "f" * 64}))
@@ -212,7 +244,7 @@ def test_a_clean_audit_log_reads_as_documented(audited, tmp_path, capsys):
     assert "`$NGARI_DATA_DIR/sovereign/audit/sovereign_audit.log`" in AUDIT_DOC
     assert f"info `{AUDIT_KEY_INFO.decode()}`" in AUDIT_DOC
     assert "`audit log OK: N entries verified`" in AUDIT_DOC
-    assert _verify(tmp_path, capsys) == (0, "audit log OK: 4 entries verified")
+    assert _verify(tmp_path, capsys) == (0, "audit log OK: 5 entries verified")
     anchor = tmp_path / "anchor.json"
     anchor.write_text(json.dumps(audit_anchor(audited)))
     assert _verify(tmp_path, capsys, "--anchor", str(anchor))[0] == 0
@@ -224,6 +256,10 @@ def test_a_clean_audit_log_reads_as_documented(audited, tmp_path, capsys):
     assert bad.value.code == 2 and "Exit status 2 means bad arguments" in AUDIT_DOC
 
 
+def _source_of(module) -> str:
+    return Path(module.__file__).read_text()
+
+
 def test_every_action_written_to_the_audit_log_is_documented():
     source = "\n".join(
         p.read_text()
@@ -231,21 +267,61 @@ def test_every_action_written_to_the_audit_log_is_documented():
     )
     actions = set(re.findall(r'\b_audit\(\s*"([a-z_]+)"', source))
     actions |= set(re.findall(r'append_audit\(\s*audit_log,\s*"([a-z_]+)"', source))
-    actions |= set(re.findall(r'_record\(\s*store,\s*key,\s*"([a-z_]+)"', source))
+    actions |= set(re.findall(r'append\(\s*held,\s*"([a-z_]+)"', source))
+    actions |= set(re.findall(r'_record\(\s*store,\s*[\w.()]+,\s*"([a-z_]+)"', source))
     actions |= set(
         re.findall(
             r'append_audit\(\s*store / "audit" / "sovereign_audit.log",\s*"([a-z_]+)"',
             source,
         )
     )
-    from core.kernel.data_plane import TAIL_SET_ASIDE
+    # The four commands write through an object that holds the audit key.
+    actions |= set(re.findall(r'\bentries\.append\(\s*"([a-z_]+)"', source))
+    actions |= set(re.findall(r'_append_or_fail\(\s*entries,\s*"([a-z_]+)"', source))
+    # The refusal a card-signed agent command records is named where it is called.
+    actions |= set(re.findall(r'"(agent_[a-z]+_refused)",\s*(?:role|purpose)=', source))
+    from core.kernel.data_plane import (
+        APPENDS_FAILED,
+        KEYSTORE_ACTIONS,
+        TAIL_SET_ASIDE,
+    )
 
+    actions |= set(KEYSTORE_ACTIONS)  # written under their constants' names
+    from core.kernel.data_plane import rotation
+
+    actions.add(rotation.FAILED)  # written by the automatic rotation
+
+    from core.kernel.data_plane import gateway_keys
+
+    gateway = {
+        gateway_keys.MINTED, gateway_keys.RENEWED, gateway_keys.REVOKED,
+        gateway_keys.REFUSED, gateway_keys.MINT_REFUSED,
+    }  # fmt: skip
+    written = _source_of(gateway_keys)
+    for name in ("MINTED", "RENEWED", "REVOKED", "REFUSED", "MINT_REFUSED"):
+        assert re.search(rf"\b{name},", written), name  # each is written somewhere
+    actions |= gateway  # written under their constants' names
+    assert "## Gateway key entries" in AUDIT_DOC
     actions.add(TAIL_SET_ASIDE)  # written by append_audit itself, after a crash
+    actions.add(APPENDS_FAILED)  # written by append_audit itself, after failures
     assert actions == {"key_provider", "store_encrypted", "retrieve_decrypted", "delete",
                        "operator_auth", "audit_tail_set_aside", "key_migrated",
                        "recovery_exported", "key_restored", "operator_pinned",
                        "roles_changed", "esignature", "esignature_refused",
-                       "agent_sponsored", "agent_sponsor_refused"}  # fmt: skip
+                       "agent_sponsored", "agent_sponsor_refused", "audit_appends_failed",
+                       "operator_reactivated", "operator_card_checked",
+                       "operator_pin_refused", "agent_suspended",
+                       "agent_suspend_refused", "agent_resumed",
+                       "agent_resume_refused", "agent_request_approved",
+                       "agent_request_denied", "agent_approval_refused",
+                       "audit_checkpoint", "audit_checkpoint_failed", "audit_checkpoint_skipped",
+                       "keystore_change", "keystore_accepted",
+                       "records_rewritten", "key_rotation_failed",
+                       "gateway_key_minted", "gateway_key_renewed",
+                       "gateway_key_revoked", "gateway_key_mint_refused",
+                       "gateway_refused", "console_test_login_disabled",
+                       "console_test_login_active"}  # fmt: skip
+    # state_rewritten is written by the state command, outside data_plane.
     assert all(f"`{action}`" in AUDIT_DOC for action in actions)
 
 
@@ -297,7 +373,7 @@ def _kernel_rows():
 def test_the_kernel_entries_table_matches_what_the_kernel_writes(tmp_path, monkeypatch):
     import asyncio
 
-    from core.kernel import KERNEL_ACTOR, NSBOSKernel
+    from core.kernel import AGENT_ACTOR, KERNEL_ACTOR, NSBOSKernel
 
     monkeypatch.setenv("NGARI_DATA_DIR", str(tmp_path))
     monkeypatch.setenv(
@@ -306,10 +382,44 @@ def test_the_kernel_entries_table_matches_what_the_kernel_writes(tmp_path, monke
     kernel = NSBOSKernel()
     agent_id = kernel.register_agent("CEO", "strategic", "a description")
     kernel.agent_runtime.scheduler.register_handler("ok", lambda p: 1)
-    kernel.create_task(agent_id, "ok", {})
-    kernel.publish_event("topic", {"m": 1})
+    kernel.create_task(agent_id, "ok", {}, by=agent_id)
+    kernel.publish_event("topic", {"m": 1}, by=agent_id)
+    kernel.permit_tool("search", by=agent_id)
+    with kernel._as(agent_id):  # a refusal and a used grant, as the hooks record them
+        kernel._deny("publish", "topic", "not listed")
+        kernel.monitor = True  # a call monitor mode lets through
+        assert kernel._monitored("publish", "topic", "not listed")
+        kernel.monitor = False
+        kernel._audit(
+            "agent_denied", "publish", {"target": "t", "reason": "r", "request": "0"}
+        )
+        kernel._audit("agent_grant_used", "publish",
+                      {"target": "t", "request": "0", "approved_by": "jdoe"})  # fmt: skip
+    kernel._unrecorded["act"] = 2  # refusals counted, not one by one
+    kernel._record_count("act")
     kernel.start()
     asyncio.run(kernel.agent_runtime.scheduler.process_queue())
+    # A tick that cannot take the call lock, and then one that can.
+    import threading
+
+    from core.kernel import CallLockBusy
+
+    taken, done = threading.Event(), threading.Event()
+
+    def hold():
+        with kernel._call_lock:
+            taken.set()
+            done.wait(10)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert taken.wait(10)
+    kernel.CALL_LOCK_SECONDS = 0.01
+    with pytest.raises(CallLockBusy):
+        kernel.tick()
+    done.set()
+    holder.join(10)
+    kernel.tick()
     kernel.stop()
     monkeypatch.setenv("NGARI_ENCRYPT_STATE", "1")  # encrypts the plaintext files
     monkeypatch.delenv("NGARI_RETENTION_DAYS")  # 21 years: expires an old message
@@ -329,8 +439,8 @@ def test_the_kernel_entries_table_matches_what_the_kernel_writes(tmp_path, monke
     kernel.stop()
     seen = {}
     for entry in kernel.data_plane.get_audit_log(10**6):
-        if entry["actor"] == KERNEL_ACTOR:
-            seen[entry["action"]] = set(entry["details"])
+        if entry["actor"] == KERNEL_ACTOR or entry["actor"].startswith(AGENT_ACTOR):
+            seen.setdefault(entry["action"], set()).update(entry["details"])
     documented = _kernel_rows()
     assert seen == documented
     assert "`kernel.audited_actions`" in AUDIT_DOC and "`audit_tail`" in AUDIT_DOC
@@ -347,7 +457,7 @@ def test_the_readme_lists_every_doc_and_nothing_else():
     )
     section = (root / "README.md").read_text().split("## Documentation", 1)[1]
     section = section.split("\n## ", 1)[0]
-    rows = set(re.findall(r"^\| `([^`]+)` \|", section, re.MULTILINE))
+    rows = set(_doc_rows(section))
     docs = {
         path for path in tracked if path.startswith("docs/") and path.endswith(".md")
     }
@@ -403,7 +513,22 @@ def test_every_command_and_option_is_in_its_document(family, monkeypatch):
 
 # Phrases shaped like a command that are not one: the line `audit verify`
 # prints when the log checks.
-_NOT_COMMANDS = {"audit log"}
+# Not command lines: the name a card signs for `audit export target set`, and
+# the gateway's refusal reason for a stop of the audit log.
+_NOT_COMMANDS = {
+    "audit log", "audit export-target", "audit checkpoint-set-aside", "audit failed",
+}  # fmt: skip
+
+
+def _options(parser) -> set[str]:
+    """The options of parser and of every command nested under it
+    (`audit export target set --unix`)."""
+    found = {o for a in parser._actions for o in a.option_strings}
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for sub in action.choices.values():
+                found |= _options(sub)
+    return found
 
 
 def test_every_command_line_a_document_shows_exists(monkeypatch):
@@ -420,8 +545,9 @@ def test_every_command_line_a_document_shows_exists(monkeypatch):
         [commands] = [
             a for a in parser._actions if isinstance(a, argparse._SubParsersAction)
         ]
-        known[family] = {name: top | {o for a in sub._actions for o in a.option_strings}
-                         for name, sub in commands.choices.items()}  # fmt: skip
+        known[family] = {
+            name: top | _options(sub) for name, sub in commands.choices.items()
+        }
     root = DOC_DIR.parent
     tracked = subprocess.run(
         ["git", "ls-files", "*.md"],
@@ -513,7 +639,8 @@ def test_every_refusal_reason_is_in_the_table():
 # The calls that append an entry, with their action and details arguments. The
 # kernel's own runtime entries go through its audit hook instead and are
 # checked against the Kernel entries table above.
-_WRITERS = {"append_audit": (1, 4), "_record": (2, 5), "_audit": (0, 3)}
+_WRITERS = {"append_audit": (1, 4), "_record": (2, 5), "_record_first": (2, 5),
+            "_audit": (0, 3)}  # fmt: skip
 
 
 def _assignments(func):
@@ -686,6 +813,7 @@ def test_the_sandbox_page_states_what_the_code_does():
         "Address space": (f"{bwrap.MEMORY_LIMIT >> 30} GiB", "memory_limit", bwrap.MEMORY_LIMIT),
         "Largest file written": (f"{bwrap.TMPFS_SIZE >> 20} MiB", "tmpfs_size", bwrap.TMPFS_SIZE),
         "Processes": (str(bwrap.MAX_PROCESSES), "max_processes", bwrap.MAX_PROCESSES),
+        "CPU time, per process": ("the wall time times the CPUs", "cpu_seconds", None),
     }  # fmt: skip
     for start, (value, param, default) in expected.items():
         [row] = [cells for label, cells in limits.items() if label.startswith(start)]
@@ -696,6 +824,8 @@ def test_the_sandbox_page_states_what_the_code_does():
         "`MAX_OPEN_FILES`",
     ]
     assert len(limits) == len(expected) + 1  # no limit the code does not have
+    assert bwrap.KILL_WAIT_SECONDS == 5.0 and "waited for at most 5 seconds" in doc
+    assert "`not_stopped`" in doc and "not_stopped" in bwrap.MODULE_REASONS
     # The calls restricted refuses: every one named, none that is not.
     part = doc[
         doc.index("`restricted` refuses with EPERM") : doc.index("It refuses `clone`")
@@ -711,7 +841,21 @@ def test_the_sandbox_page_states_what_the_code_does():
         bwrap.DEFAULT_SECCOMP_LEVEL == "restricted"
         and "`restricted` is the default" in doc
     )
-    assert set(bwrap.SECCOMP_LEVELS) == {"", "restricted", "strict"}
+    assert set(bwrap.SECCOMP_LEVELS) == {"", "restricted", "strict", "allowlist"}
+    # The module's own description names each level and the default.
+    assert all(f'"{level}"' in bwrap.__doc__ for level in bwrap.SECCOMP_LEVELS)
+    assert f'None means the default, "{bwrap.DEFAULT_SECCOMP_LEVEL}"' in bwrap.__doc__
+    # The allowlist: its size on each architecture, and what it leaves out.
+    listed = seccomp.ALLOWED_SYSCALLS
+    on_x86 = sum(name in seccomp._X86_64_NUMBERS for name in listed)
+    on_arm = sum(name in seccomp._AARCH64_NUMBERS for name in listed)
+    assert (
+        f"`allowlist` names {len(listed)} system calls, {on_x86} of which exist on "
+        f"x86_64 and {on_arm} on aarch64, and kills the process on any other"
+    ) in doc
+    assert not {
+        "socket", "socketpair", "execve", "fork", "kill", "ptrace", "setsid", "setuid",
+    } & set(listed)  # fmt: skip
     # Mounts: the writable ones are the tmpfs mounts, the read-only binds are named.
     args = bwrap._build_bwrap_args()
     tmpfs = [args[i + 1] for i, a in enumerate(args) if a == "--tmpfs"]
@@ -726,8 +870,25 @@ def test_the_sandbox_page_states_what_the_code_does():
     # The error names a result can carry.
     errors = _table(text, "| `error` |")
     assert {"`timeout:<N>s`", "`sandbox_unavailable`", f"`{bwrap.SECCOMP_NOT_INSTALLED}`",
-            f"`{bwrap.SANDBOX_NOT_STARTED}`", "anything else"} == set(errors)  # fmt: skip
+            f"`{bwrap.SANDBOX_NOT_STARTED}`", f"`{bwrap.SECCOMP_KILLED}`",
+            f"`{bwrap.CPU_LIMIT}`", f"`{bwrap.CGROUP_UNAVAILABLE}`",
+            f"`{bwrap.CGROUP_NOT_JOINED}`", f"`{bwrap.OUT_OF_MEMORY}`",
+            "anything else"} == set(errors)  # fmt: skip
+    # The run cgroup: the setting, what is set in a group, and what is reported.
+    from core.kernel.sandbox import cgroup
+
+    assert f"`{cgroup.CGROUP_ENV}` (or `BwrapSandbox(cgroup=...)`)" in doc
+    assert params["cgroup"].default is None
+    group = _table(text, "| In the run's group |")
+    assert set(group) == {
+        "`memory.max`", "`memory.swap.max`", "`memory.oom.group`", "`pids.max`",
+    }  # fmt: skip
+    source = inspect.getsource(cgroup)
+    assert all(name.strip("`") in source for name in group)
+    assert "Environment=NGARI_SANDBOX_CGROUP=/sys/fs/cgroup/" in text
+    assert "`cgroup_limits`" in doc and "`cgroup_probe`" in doc
     assert "sandbox_unavailable" in inspect.getsource(bwrap)
+    assert bwrap.AGENT_CODE_NAME == "<agent code>" and "`<agent code>`" in doc
 
 
 # -- RETENTION.md ----------------------------------------------------------------------
@@ -822,3 +983,65 @@ def test_the_pii_page_examples_are_redacted_as_it_says():
     assert off == ["0", "false", "no", "off"]
     assert all(f'"{v}"' in inspect.getsource(kernel_mod.main) for v in off)
     assert "from core.kernel.data_plane.redact import RedactingFormatter" in text
+
+
+_ROOT = DOC_DIR.parent
+# The phrase tells a change ("used to"), not what holds. A line break, a
+# comment marker, an underscore or a hyphen may sit between its two words.
+_HISTORY_PHRASE = re.compile(r"(?<![A-Za-z])no(?:[\s#/*_-]|//)+longer", re.IGNORECASE)
+# Files that may hold it, with the reason: the narration check of the pilot
+# page names the phrase it looks for.
+_HISTORY_PHRASE_ALLOWED = {"tests/test_pilot_checklist.py"}
+# The 0.2.0 section of the changelog is the text published with that release,
+# kept as it was published; the rest of the file is checked.
+_PUBLISHED_SECTION = re.compile(
+    r"^## \[0\.2\.0\].*?(?=^## \[0\.1\.0\])", re.MULTILINE | re.DOTALL
+)
+
+
+def _wording_files():
+    for top, patterns in (
+        ("core", ("*.py",)),
+        ("tests", ("*.py",)),
+        ("docs", ("*.md",)),
+        ("scripts", ("*.py", "*.sh")),
+        ("ui/console/src", ("*.ts", "*.tsx", "*.css", "*.html")),
+    ):
+        for pattern in patterns:
+            yield from (_ROOT / top).rglob(pattern)
+    yield from _ROOT.glob("*.md")
+
+
+def test_no_page_or_comment_states_a_change_in_place_of_what_holds():
+    found = []
+    for path in sorted(set(_wording_files())):
+        rel = path.relative_to(_ROOT).as_posix()
+        if rel in _HISTORY_PHRASE_ALLOWED or "node_modules" in path.parts:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if rel == "CHANGELOG.md":
+            text = _PUBLISHED_SECTION.sub(lambda m: "\n" * m.group().count("\n"), text)
+        for m in _HISTORY_PHRASE.finditer(text):
+            found.append(f"{rel}:{text.count(chr(10), 0, m.start()) + 1}")
+    assert found == []
+
+
+@pytest.mark.parametrize(
+    "first, joint, second",
+    [
+        ("No", " ", "longer"),
+        ("NO", " ", "LONGER"),
+        ("no", "_", "longer"),
+        ("no", "-", "longer"),
+        ("no", "\n", "longer"),
+        ("no", " # ", "longer"),
+    ],
+)
+def test_the_history_phrase_pattern_finds_each_spelling(first, joint, second):
+    assert _HISTORY_PHRASE.search(f"a {first}{joint}{second} b")
+
+
+def test_the_history_phrase_pattern_leaves_other_words_alone():
+    assert not _HISTORY_PHRASE.search(
+        "none" + " longer, a long wait, piano" + " longer"
+    )

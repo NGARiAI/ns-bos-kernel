@@ -211,3 +211,17 @@ def test_a_component_built_alone_uses_its_own_default_directory(
         ("generative_ui", True): root / "ui", ("generative_ui", False): root / "ui",
     }  # fmt: skip
     assert where() == own[(component, env_set)]
+
+
+def test_the_root_pages_name_the_gateway_and_the_console():
+    readme = (ROOT / "README.md").read_text()
+    for name in ("GATEWAY.md", "CONSOLE_PROCESS.md", "CONSOLE_API.md"):
+        assert (ROOT / "docs" / name).is_file()
+        assert f"docs/{name}" in readme
+        assert f"docs/{name}" in DOC
+    assert (ROOT / "core" / "console").is_dir()
+    assert "core/console" in DOC
+    assert "NGARI_GATEWAY=1" in DOC
+    assert "NGARI_GATEWAY=1" in readme
+    assert "test login" in readme
+    assert "command line only" not in DOC
