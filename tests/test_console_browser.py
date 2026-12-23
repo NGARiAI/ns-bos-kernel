@@ -35,6 +35,7 @@ from test_console_test_login import PIN, turn_on
 from test_security_claims import _network_sockets
 from trust_pki import CA, new_key, pem
 
+from core.kernel import VERSION as KERNEL_VERSION
 from core.kernel.data_plane import agent_requests, node_id
 
 REQUIRE_ENV = "NGARI_REQUIRE_BROWSER"
@@ -3946,7 +3947,7 @@ def test_aibom_gives_the_facts_as_returned_and_names_what_it_does_not_hold(
     try:
         page.wait_for_selector("table[aria-label='Agents in the AI-BOM'] tbody tr")
         first = ledger(page, "What the kernel holds")
-        assert "Yes, every source was read" in first and "0.1.0" in first
+        assert "Yes, every source was read" in first and KERNEL_VERSION in first
         agents = page.locator("table[aria-label='Agents in the AI-BOM'] tbody tr")
         assert agents.count() == 4
         reviewer = agents.filter(has_text="Reviewer").inner_text()

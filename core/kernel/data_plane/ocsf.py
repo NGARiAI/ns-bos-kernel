@@ -27,7 +27,7 @@ from typing import NamedTuple
 SCHEMA_VERSION = "1.10.0"
 PRODUCT = "ns-bos-kernel"
 # The kernel's version (core.kernel.VERSION); a test holds the two equal.
-PRODUCT_VERSION = "0.1.0"
+PRODUCT_VERSION = "0.3.0"
 LOG_NAME = "sovereign_audit"
 
 # An event's JSON, compact and ASCII, is at most this many bytes. RFC 5425

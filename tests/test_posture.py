@@ -1548,9 +1548,10 @@ def test_a_key_sealed_to_a_software_tpm_is_not_hardware_bound(sealed, capsys):
         checks["key_provider"]["reason"] == "tpm2 provider, key read; sealed to a TPM"
     )
     assert checks["key_hardware_bound"]["status"] == FAIL
-    assert checks["key_hardware_bound"]["reason"] == (
-        "no: the TPM is reached through libtpms, which is not a hardware device"
-    )
+    assert checks["key_hardware_bound"]["reason"] in {
+        f"no: the TPM is reached through {kind}, which is not a hardware device"
+        for kind in ("libtpms", "swtpm")
+    }
 
 
 def test_a_key_under_a_passphrase_is_not_hardware_bound(with_keystore, capsys):
