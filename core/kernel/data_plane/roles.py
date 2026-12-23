@@ -10,23 +10,38 @@ import contextlib
 import fcntl
 import json
 import os
+import secrets
 from collections.abc import Iterator
 from pathlib import Path
 
 from .keys import _sync_directory, _write_synced
-from .operator_auth import OperatorAuthError, user_id_problem
+from .operator_auth import OperatorAuthError, plainly_absent, user_id_problem
 
 ROLES = ("admin", "author", "reviewer", "approver", "sponsor")
+CONSOLE_PREFIX = "console-"  # console roles live in the console settings, not here
 ROLES_VERSION = 1
 ROLES_FILE = "roles.json"
 # The role each gated command needs. A gated command missing here is refused.
 COMMAND_ROLES = {
     "keys migrate": "admin",
+    "keys accept-keystore": "admin",
+    "keys rotate": "admin",
+    "keys rewrite": "admin",
+    "keys retire": "admin",
+    "keys destroy": "admin",
     "keys export-recovery": "admin",
     "keys restore": "admin",
     "keys pin-operator": "admin",
     "keys set-roles": "admin",
+    "keys reactivate": "admin",
     "state decrypt": "admin",
+    "audit adopt-legacy": "admin",
+    "audit checkpoint-set-aside": "admin",
+    "audit export-target": "admin",
+    "changes withdraw": "admin",
+    "changes abort-pending": "admin",
+    "console disable": "admin",
+    "console clock-ack": "admin",
 }
 
 
@@ -46,11 +61,11 @@ def load_roles(store: Path) -> dict[str, list[str]] | None:
     try:
         data = path.read_bytes()
     except FileNotFoundError:
-        # A link to a file that is not there (a volume not mounted) is a
-        # roles file that cannot be read, not the absence of one.
-        if os.path.lexists(path):
-            raise bad("is a link to a file that does not exist") from None
-        return None
+        # Only a roles file plainly not there is no roles file: a link to
+        # nothing (a volume not mounted) is one that cannot be read.
+        if plainly_absent(path):
+            return None
+        raise bad("cannot be read: a link to nothing is on the way") from None
     except OSError as exc:
         raise bad(f"cannot be read ({exc.strerror})") from None
     try:
@@ -115,6 +130,11 @@ def parse_roles(given: str) -> list[str]:
     if given.strip().lower() == "none":
         return []
     granted = [r.strip() for r in given.split(",")]
+    if any(r.startswith(CONSOLE_PREFIX) for r in granted):
+        raise ValueError(
+            "a console role is not set here: it is granted by a signed "
+            "console.roles change (docs/CHANGE_REQUESTS.md)"
+        )
     unknown = [r for r in granted if r not in ROLES]
     if unknown:
         raise ValueError(
@@ -139,9 +159,11 @@ def roles_lock(store: Path) -> Iterator[None]:
 
 
 def write_roles(store: Path, roles: dict[str, list[str]]) -> None:
-    """Replace roles.json in one rename, synced, mode 0600."""
+    """Replace roles.json in one rename, synced, mode 0600. The temporary
+    name carries random bytes: a process killed while writing leaves its file,
+    and a later one with the same process id must not meet it."""
     path = roles_path(store)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.new")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.new")
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         _write_synced(fd, roles_bytes(roles))

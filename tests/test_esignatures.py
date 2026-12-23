@@ -96,6 +96,7 @@ def _record(tmp_path, text="Batch 42 deviation report, rev 3\n", name="report.tx
 def _sign(tmp_path, env, record, meaning="approval", pin="123456"):
     pin_file = tmp_path / "pin"
     pin_file.write_text(pin)
+    pin_file.chmod(0o600)
     args = ["sign", str(record), "--meaning", meaning, "--pin-file", str(pin_file)]
     return records_cli.cli(args, env)
 
@@ -462,11 +463,11 @@ def test_an_anchor_kept_after_signing_catches_a_rewritten_refusal(
     anchor = audit_anchor(_log(store))
     entries = [json.loads(x) for x in _log(store).read_text().splitlines()]
     assert [e["action"] for e in entries] == [
-        "key_provider", "esignature_refused", "esignature",
+        "key_provider", "command_entries_keyed", "esignature_refused", "esignature",
     ]  # fmt: skip
-    kept = [entries[0], entries[2]]
-    kept[1]["prev_hash"] = kept[0]["hash"]
-    kept[1]["hash"] = SovereignDataPlane._entry_hash(kept[1])
+    kept = [entries[0], entries[1], entries[3]]
+    kept[2]["prev_hash"] = kept[1]["hash"]
+    kept[2]["hash"] = SovereignDataPlane._entry_hash(kept[2])
     _log(store).write_text("".join(json.dumps(e) + "\n" for e in kept))
     plane = SovereignDataPlane(str(store))
     assert plane.verify_audit_integrity()  # the refusal is gone without trace
@@ -777,7 +778,7 @@ def test_a_role_taken_away_while_the_pin_is_typed_counts(soft_card, tmp_path, ca
         roles_bytes({"jdoe": ["approver"], "boss": ["admin"]})
     )
     fifo = tmp_path / "pin.fifo"
-    os.mkfifo(fifo)
+    os.mkfifo(fifo, 0o600)
     record = _record(tmp_path)
     args = ["sign", str(record), "--meaning", "approval", "--pin-file", str(fifo)]
     result = {}
