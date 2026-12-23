@@ -21,6 +21,9 @@ TABLES = {"x86_64": seccomp._X86_64_NUMBERS, "aarch64": seccomp._AARCH64_NUMBERS
 BLOCKED = set(
     seccomp.DANGEROUS_SYSCALLS + seccomp.NETWORK_SYSCALLS + seccomp.PROCESS_SYSCALLS
 )
+NAMED = BLOCKED | set(
+    seccomp.ALLOWED_SYSCALLS + seccomp.ALLOWLIST_ENOSYS + seccomp.ALLOWLIST_OWN_PROCESS
+)
 
 
 def _parse(header: Path) -> dict:
@@ -37,7 +40,7 @@ def test_tables_match_the_kernel_headers(arch):
     if not HEADERS[arch].exists():
         pytest.skip(f"{HEADERS[arch]} not installed")
     header = _parse(HEADERS[arch])
-    expected = {name: header[name] for name in BLOCKED if name in header}
+    expected = {name: header[name] for name in NAMED if name in header}
     assert TABLES[arch] == expected
 
 
@@ -98,7 +101,7 @@ def test_the_aarch64_filter_has_no_x32_check():
     assert all(k != 0x40000000 for _, _, _, k in prog)
 
 
-def test_the_sandbox_installs_the_program_apply_seccomp_does():
+def test_the_sandbox_installs_the_program_filter_program_builds():
     nrs = bwrap._resolve_seccomp_nrs("strict")
     arch = seccomp.ARCH_X86_64
     program = seccomp.filter_program(nrs, arch)
@@ -251,40 +254,6 @@ def test_a_refused_sandbox_reports_no_seccomp(monkeypatch):
     monkeypatch.setattr(bwrap, "_BWRAP_PATH", None)
     caps = bwrap.BwrapSandbox(require_bwrap=True).get_capabilities()
     assert caps["seccomp_probe"] == {"ok": False, "error": "sandbox_unavailable"}
-
-
-# -- apply_seccomp() on the calling process (run in a child) ---------------------
-
-
-def _child(code: str) -> str:
-    run = subprocess.run(
-        [sys.executable, "-c", "import ctypes, os\nfrom core.kernel.sandbox import seccomp\n" + code],
-        capture_output=True, text=True, timeout=60, check=False,
-        cwd=Path(__file__).resolve().parent.parent,
-    )  # fmt: skip
-    return (run.stdout + run.stderr).strip()
-
-
-@ON_X86
-def test_apply_seccomp_blocks_what_it_is_given_and_nothing_else():
-    out = _child(
-        "ok = seccomp.apply_seccomp([seccomp.SYSCALL_NUMBERS['ptrace']])\n"
-        "l = ctypes.CDLL(None, use_errno=True)\n"
-        "l.syscall(101, 0xFFFF, 0, 0, 0); ptrace = ctypes.get_errno()\n"
-        "l.syscall(0x40000000 | 39); x32 = ctypes.get_errno()\n"
-        "nnp = 'NoNewPrivs:\\t1\\n' in open('/proc/self/status').readlines()\n"
-        "print(ok, ptrace, x32, os.readlink('/proc/self/exe') != '', os.getpid() > 0, nnp)\n"
-    )
-    assert out == "True 1 1 True True True"
-
-
-def test_apply_seccomp_reports_failure_on_an_unknown_architecture():
-    out = _child(
-        "seccomp.platform.machine = lambda: 'riscv64'\n"
-        "print(seccomp.apply_seccomp([1]))\n"
-    )
-    assert out.splitlines()[0] == "False"
-    assert "no syscall table for 'riscv64'" in out
 
 
 # -- no new namespaces -----------------------------------------------------------------
@@ -483,67 +452,16 @@ def test_agent_code_cannot_write_the_status_byte(box):
     assert (result.stdout.strip(), result.error) == ("[]", "")
 
 
-# -- apply_seccomp installs what the sandbox installs ----------------------------------
+def test_names_without_a_number_are_reported_and_not_resolved(monkeypatch):
+    monkeypatch.setattr(seccomp, "SYSCALL_NUMBERS", {"ptrace": 101, "mount": 165})
+    nums, unresolved = seccomp._resolve_blocked(["ptrace", "no_such_call", "mount"])
+    assert (nums, unresolved) == ([101, 165], ["no_such_call"])
 
 
-def test_apply_seccomp_with_a_level_builds_the_sandbox_program(monkeypatch):
-    # A list alone cannot refuse clone(CLONE_NEWUSER) or clone3; a level adds
-    # the rules get_profile reports for restricted.
-    from core.kernel.sandbox import bwrap, seccomp
-
-    here = seccomp.current_arch()
-    if here is None:
-        pytest.skip("no syscall table here")
-    built = []
-    real = seccomp.filter_program
-    monkeypatch.setattr(
-        seccomp,
-        "filter_program",
-        lambda *a, **kw: built.append(real(*a, **kw)) or built[-1],
-    )
-
-    class FakeLibc:  # nothing is installed on the test process
-        def prctl(self, *args):
-            return 0
-
-    monkeypatch.setattr(seccomp.ctypes, "CDLL", lambda *a, **kw: FakeLibc())
-    nums = seccomp.get_profile("restricted")["blocked_numbers"]
-    built.clear()  # get_profile builds one to count its instructions
-    assert seccomp.apply_seccomp(nums, level="restricted")
-    assert seccomp.apply_seccomp(nums)
-    assert built == [
-        real(bwrap._resolve_seccomp_nrs("restricted"), here[1],
-             **seccomp.level_rules("restricted", here[2])),
-        real(nums),
-    ]  # fmt: skip
-    with pytest.raises(ValueError, match="is not ''"):
-        seccomp.apply_seccomp(nums, level="Restricted")
-
-
-@pytest.mark.parametrize("level", ["restricted", ""])
-def test_apply_seccomp_restricted_answers_clone3_with_enosys(level):
-    import subprocess
-    import sys
-
-    from core.kernel.sandbox import seccomp
-
-    if seccomp.current_arch() is None or "clone3" not in seccomp.SYSCALL_NUMBERS:
-        pytest.skip("no syscall table here")
-    code = (
-        "import ctypes, errno\n"
-        "from core.kernel.sandbox import seccomp\n"
-        "nums = seccomp.get_profile('restricted')['blocked_numbers']\n"
-        f"assert seccomp.apply_seccomp(nums, level={level!r})\n"
-        "libc = ctypes.CDLL(None, use_errno=True)\n"
-        "libc.syscall(seccomp.SYSCALL_NUMBERS['clone3'], None, 0)\n"
-        "print(errno.errorcode[ctypes.get_errno()])\n"
-    )
-    out = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    assert out.returncode == 0, out.stderr
-    assert out.stdout.strip() == ("ENOSYS" if level else "EINVAL")
+def test_a_profile_lists_the_names_it_could_not_resolve(monkeypatch):
+    monkeypatch.setattr(seccomp, "SYSCALL_NUMBERS", {"ptrace": 101})
+    profile = seccomp.get_profile("restricted")
+    assert profile["blocked_numbers"] == [101]
+    assert profile["unresolved"] == [
+        n for n in seccomp.DANGEROUS_SYSCALLS if n != "ptrace"
+    ]
