@@ -389,7 +389,9 @@ form when editing a `uses:` line.
 on pushes and pull requests to `master` and `main`, and on Wednesdays at 05:41
 UTC. Results appear under Security > Code scanning. The job skips itself in a
 private repository, where code scanning needs GitHub Code Security. It is not
-part of `ci-ok`.
+part of `ci-ok`. It leaves out `.semgrep`, whose cases are code the rules must
+report, and `tests`, which make weak keys, open file modes and old TLS versions
+to show that the kernel refuses them; the kernel's own code is analysed whole.
 
 ## Semgrep
 

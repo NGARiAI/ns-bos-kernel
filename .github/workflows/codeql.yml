@@ -42,10 +42,13 @@ jobs:
           languages: ${{ matrix.language }}
           build-mode: none
           queries: security-extended
-          # The cases for the semgrep rules are code the rules must report.
+          # The cases for the semgrep rules are code the rules must report, and
+          # the tests make weak keys, open file modes and old TLS versions to
+          # show that the kernel refuses them.
           config: |
             paths-ignore:
               - .semgrep
+              - tests
       - uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
         with:
           category: /language:${{ matrix.language }}
