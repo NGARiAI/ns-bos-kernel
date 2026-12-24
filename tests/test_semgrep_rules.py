@@ -103,7 +103,7 @@ def test_the_document_lists_the_rules_that_exist():
     assert "`.semgrep/kernel.py` holds cases for every rule" in section
 
 
-def test_codeql_does_not_scan_the_cases():
+def test_codeql_leaves_out_the_cases_and_the_tests_alone():
     codeql = yaml.safe_load((ROOT / ".github" / "workflows" / "codeql.yml").read_text())
     (init,) = [
         step
@@ -111,4 +111,8 @@ def test_codeql_does_not_scan_the_cases():
         for step in job["steps"]
         if "codeql-action/init" in step.get("uses", "")
     ]
-    assert yaml.safe_load(init["with"]["config"]) == {"paths-ignore": [".semgrep"]}
+    # The kernel's own code is analysed whole: only the rule cases and the
+    # tests, which make weak keys and open modes on purpose, are left out.
+    assert yaml.safe_load(init["with"]["config"]) == {
+        "paths-ignore": [".semgrep", "tests"]
+    }
