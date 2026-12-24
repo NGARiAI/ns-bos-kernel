@@ -137,11 +137,14 @@ manifest still checks if it is put back.
 ## Keys and commands
 
 The owner makes the signing key once, on a machine that is not the
-inference host, and keeps the private key off the deployed machines:
+inference host, and keeps the private key off the deployed machines. The
+commands need OpenSSL 3.2 or later: OpenSSL 3.0 and 3.1 have no `-saltlen`
+and write an 8-byte salt, which `sign` refuses (`key encryption`), so on a
+machine with one of those the key is made on another machine.
 
     openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
       | openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256 \
-        -iter 600000 -out signer.key
+        -iter 600000 -saltlen 16 -out signer.key
     openssl pkey -in signer.key -pubout -out signer.pub
 
 The commands run offline from the installed kernel, as `ns-bos models` or as
@@ -169,7 +172,7 @@ failed, and 2 on a usage error.
 PKCS #8 PBES2 with PBKDF2 over HMAC with SHA-256, SHA-384 or SHA-512 and
 AES-256-CBC, with 600,000 to 5,000,000 rounds and a salt of 16 bytes or more,
 which is what the `openssl pkcs8` command above writes with its
-`-iter 600000`. It refuses fewer or more rounds, a shorter salt, a length or
+`-iter 600000 -saltlen 16`. It refuses fewer or more rounds, a shorter salt, a length or
 round count not in DER's one encoding, the legacy PEM
 encryption, any block with PEM header lines, scrypt, PBKDF2 with SHA-1 and
 any other cipher (`key encryption`), and a key that is not encrypted

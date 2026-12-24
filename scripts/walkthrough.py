@@ -1396,6 +1396,19 @@ class _RunningKernel:
         return False
 
 
+def openssl_has_saltlen() -> bool:
+    """Whether this machine's `openssl pkcs8` takes -saltlen (OpenSSL 3.2 and
+    later), the one way it writes the 16-byte salt models sign requires."""
+    try:
+        shown = subprocess.run(
+            ["openssl", "pkcs8", "-help"], capture_output=True, check=False,
+            timeout=scaled(30),
+        )  # fmt: skip
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return b"-saltlen" in shown.stdout + shown.stderr
+
+
 class _Pilot:
     """The commands of docs/PILOT_CHECKLIST.md that run offline here, in the
     page's order. The use cases that go on from one another share one pilot
@@ -1655,6 +1668,11 @@ class _Pilot:
     def uc9(self):
         if shutil.which("openssl") is None:
             raise Skip("openssl is not installed")
+        if not openssl_has_saltlen():
+            raise Skip(
+                "openssl before 3.2 has no -saltlen and writes an 8-byte salt, "
+                "which models sign refuses"
+            )
         folder = self.base / "models"
         folder.mkdir()
         passphrase = folder / "pass"
@@ -1680,7 +1698,8 @@ class _Pilot:
         )
         wrapped = subprocess.run(
             ["openssl", "pkcs8", "-topk8", "-v2", "aes-256-cbc", "-v2prf", "hmacWithSHA256",
-             "-iter", "600000", "-passout", f"file:{passphrase}", "-out", str(key)],
+             "-iter", "600000", "-saltlen", "16", "-passout", f"file:{passphrase}",
+             "-out", str(key)],
             input=made.stdout,
             capture_output=True,
             check=False,

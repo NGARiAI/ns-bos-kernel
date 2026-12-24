@@ -577,11 +577,24 @@ def test_a_header_line_in_an_encrypted_block_is_refused():
         assert err.value.reason == "key encryption"
 
 
-@pytest.mark.skipif(shutil.which("openssl") is None, reason="needs the openssl command")
+def _openssl_has_saltlen():
+    if shutil.which("openssl") is None:
+        return False
+    shown = subprocess.run(
+        ["openssl", "pkcs8", "-help"], capture_output=True, check=False
+    )
+    return b"-saltlen" in shown.stdout + shown.stderr
+
+
+@pytest.mark.skipif(
+    not _openssl_has_saltlen(),
+    reason="needs an openssl whose pkcs8 takes -saltlen (3.2 and later)",
+)
 def test_the_key_the_documented_openssl_commands_make_signs(tmp_path, capsys):
     # The flags the page gives, with the passphrase on the command line here
     # so that the command does not ask for it.
-    for flag in ("-topk8", "-v2 aes-256-cbc", "-v2prf hmacWithSHA256", "-iter 600000"):
+    for flag in ("-topk8", "-v2 aes-256-cbc", "-v2prf hmacWithSHA256", "-iter 600000",
+                 "-saltlen 16"):  # fmt: skip
         assert flag in " ".join(DOC.split()), flag
     key, secret, out = tmp_path / "signer.key", tmp_path / "secret", tmp_path / "m.json"
     made = subprocess.run(
@@ -590,7 +603,8 @@ def test_the_key_the_documented_openssl_commands_make_signs(tmp_path, capsys):
     )  # fmt: skip
     subprocess.run(
         ["openssl", "pkcs8", "-topk8", "-v2", "aes-256-cbc", "-v2prf", "hmacWithSHA256",
-         "-iter", "600000", "-passout", "pass:correct horse", "-out", str(key)],
+         "-iter", "600000", "-saltlen", "16", "-passout", "pass:correct horse",
+         "-out", str(key)],
         input=made.stdout, capture_output=True, check=True,
     )  # fmt: skip
     secret.write_text("correct horse\n")
@@ -600,7 +614,7 @@ def test_the_key_the_documented_openssl_commands_make_signs(tmp_path, capsys):
     # The same command with fewer rounds makes a key `sign` refuses.
     subprocess.run(
         ["openssl", "pkcs8", "-topk8", "-v2", "aes-256-cbc", "-v2prf", "hmacWithSHA256",
-         "-iter", "10000", "-passin", "pass:correct horse",
+         "-iter", "10000", "-saltlen", "16", "-passin", "pass:correct horse",
          "-passout", "pass:correct horse", "-in", str(key),
          "-out", str(tmp_path / "weak.key")],
         capture_output=True, check=True,

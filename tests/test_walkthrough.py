@@ -971,6 +971,8 @@ def test_the_signing_passphrase_of_the_pilot_is_a_secret_and_its_file_is_made(
 ):
     if not (walkthrough.shutil.which("openssl")):
         pytest.skip("openssl is not installed")
+    if not walkthrough.openssl_has_saltlen():
+        pytest.skip("needs an openssl whose pkcs8 takes -saltlen (3.2 and later)")
     w = walk(tmp_path)
     w.work.mkdir()
     monkeypatch.setenv("NGARI_DATA_DIR", str(w.data))
