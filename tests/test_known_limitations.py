@@ -569,6 +569,16 @@ def test_the_fallback_gives_root_code_limits_it_can_raise():
     assert "setrlimit" in seccomp.ALLOWED_SYSCALLS
 
 
+def test_the_fallbacks_process_limit_counts_the_users_own_tasks():
+    from core.kernel.sandbox import bwrap
+
+    assert "its process limit of 64 counts every process and thread" in TEXT
+    # RLIMIT_NPROC is the one process bound of a run without a cgroup, and
+    # Linux counts it over every task of the user, not the run's alone.
+    assert bwrap.MAX_PROCESSES == 64
+    assert bwrap.BwrapSandbox(require_bwrap=False).limits["RLIMIT_NPROC"] == 64
+
+
 def test_filters_exist_for_two_architectures_only():
     from core.kernel.sandbox import seccomp
 

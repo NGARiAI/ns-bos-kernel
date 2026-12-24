@@ -10,6 +10,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+from fallback_room import need_fallback_room
 
 from core.kernel.sandbox import bwrap
 
@@ -348,6 +349,7 @@ def test_a_timed_out_run_is_not_left_running(path, monkeypatch):
 
 
 def test_the_fallback_timeout_kills_what_the_agent_started(fallback, tmp_path):
+    need_fallback_room(8)
     import time
 
     # A child and a grandchild that each leave the process group, then write
@@ -739,6 +741,7 @@ def test_open_files_are_bounded(sandbox):
 
 
 def test_a_double_fork_does_not_outlive_a_fallback_timeout(fallback, tmp_path):
+    need_fallback_room(8)
     # A grandchild whose parent exits belongs to init at once, so the tree
     # read from /proc does not reach it; its session still leads back.
     import time

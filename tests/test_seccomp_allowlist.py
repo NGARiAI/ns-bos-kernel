@@ -7,6 +7,7 @@ this machine."""
 import platform
 
 import pytest
+from fallback_room import need_fallback_room
 
 from core.kernel.sandbox import bwrap, seccomp
 
@@ -326,7 +327,9 @@ print(json.dumps(out, sort_keys=True))
 
 
 @HAS_TABLE
-def test_ordinary_work_runs_under_the_allowlist(box):
+def test_ordinary_work_runs_under_the_allowlist(box, request):
+    if request.node.callspec.params.get("box") == "fallback":
+        need_fallback_room(8)
     import json
 
     result = box.execute_python(WORK, seccomp_level="allowlist")

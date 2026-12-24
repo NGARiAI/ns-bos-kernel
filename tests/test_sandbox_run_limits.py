@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 import pytest
+from fallback_room import need_fallback_room
 
 from core.kernel.sandbox import bwrap, cgroup
 
@@ -482,7 +483,9 @@ def test_memory_is_bounded_for_the_processes_of_a_run_together(make, parent):
     assert _groups(parent) == []
 
 
-def test_without_a_cgroup_the_same_processes_all_run(make):
+def test_without_a_cgroup_the_same_processes_all_run(make, request):
+    if request.node.callspec.params.get("make") == "fallback":
+        need_fallback_room(8)
     box = make(memory_limit=128 << 20, timeout=30)
     result = box.execute_python(MANY_PROCESSES.replace("time.sleep(20)", "pass"))
     assert (result.stdout.strip(), result.error) == ("all four ran", "")

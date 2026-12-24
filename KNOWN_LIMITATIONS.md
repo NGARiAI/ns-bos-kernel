@@ -668,7 +668,10 @@ the code, so an item that is fixed fails the suite until it is removed here.
   subprocess with the filter and limits, no namespaces and the host's
   network, unless
   `NGARI_SANDBOX_REQUIRE_BWRAP=1`. When the kernel runs as root, that code
-  is root: it can raise the limits again, among everything else.
+  is root: it can raise the limits again, among everything else. As an
+  ordinary user, its process limit of 64 counts every process and thread
+  that user already runs, so under a user with that many running the code
+  cannot start a process or a thread and its run fails.
 - **A run's output is cut to its last 10,000 characters per stream.** The
   standard output and the standard error of a run each keep the last
   10,000 characters; what came before is dropped while the code runs
