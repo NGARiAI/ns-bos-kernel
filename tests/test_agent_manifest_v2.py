@@ -1658,8 +1658,14 @@ def test_an_error_while_checking_refuses_a_grant_with_no_path(
     # replacement and is not listed.
     (store / "agents" / "superseded").mkdir(exist_ok=True)
 
+    real = agent_manifest.os.listdir
+
     def listdir(path):
-        raise raised
+        # The folder of kept copies alone: before Python 3.13, Path.iterdir
+        # lists through os.listdir too, and the pinned certificates are read so.
+        if Path(path).name == "superseded":
+            raise raised
+        return real(path)
 
     monkeypatch.setattr(agent_manifest.os, "listdir", listdir)
     caplog.set_level("WARNING", logger=agent_manifest.logger.name)

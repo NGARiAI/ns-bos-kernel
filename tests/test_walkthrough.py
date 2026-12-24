@@ -135,12 +135,16 @@ def test_the_whole_story_runs_end_to_end(tmp_path):
     needs = ("NGARI_REQUIRE_TPM_SIM", "NGARI_REQUIRE_PKCS11_SIM", "NGARI_REQUIRE_BWRAP")
     if all(os.environ.get(name) == "1" for name in needs):
         # With every tool required, only the cases that cannot run in a script
-        # (and the one that needs a network namespace) may be skipped.
-        assert set(skipped_cases) <= {
+        # (and the one that needs a network namespace, and the one that needs
+        # an openssl whose pkcs8 takes -saltlen) may be skipped.
+        allowed = {
             "use case 1, install from the offline kit",
             "use case 2, no off-machine socket",
             "use case 12, recover a store with a bundle",
         }
+        if not walkthrough.openssl_has_saltlen():
+            allowed.add("use case 9, check a model against the signed manifest")
+        assert set(skipped_cases) <= allowed
 
     # No PIN and no gateway key in anything the run wrote for a reader.
     kept = [text, json.dumps(summary)]
