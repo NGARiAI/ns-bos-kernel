@@ -83,9 +83,11 @@ def test_the_whole_story_runs_end_to_end(tmp_path):
     assert [(s["step"], s["status"]) for s in summary["steps"]] == [
         (r.step, r.status) for r in report.results
     ]
-    # Use cases 1 and 12 cannot run in a script, so the run says it is not whole.
+    # Use cases 1 and 12 cannot run in a script, and 9 needs an openssl whose
+    # pkcs8 takes -saltlen, so the run says it is not whole.
     assert summary["complete"] is False
-    assert any("skipped: 1, 12" in note for note in summary["notes"])
+    skipped = "1, 12" if walkthrough.openssl_has_saltlen() else "1, 9, 12"
+    assert any(f"skipped: {skipped}" in note for note in summary["notes"])
     assert "; the run is not complete" in text.splitlines()[-1]
     # The PIN file and the pilot's passphrase file are removed when the run ends.
     assert not (work / "pin").exists()
