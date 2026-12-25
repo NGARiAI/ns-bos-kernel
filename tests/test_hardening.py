@@ -47,6 +47,7 @@ def _store_with_pin(tmp_path, pin_text):
     (store / "keys" / "master.key").write_bytes(Fernet.generate_key())
     pin = tmp_path / "pin"
     pin.write_bytes(pin_text)
+    pin.chmod(0o600)
     return store, pin
 
 
@@ -62,10 +63,11 @@ def _entries(store):
 def test_a_failure_inside_the_gate_is_refused_and_recorded(tmp_path, monkeypatch):
     store, pin = _store_with_pin(tmp_path, b"123456\n")
 
-    def broken(self, action, store, pin):
+    def broken(self, action, store, pin, expect=None):
         raise RuntimeError("secret detail 123456")
 
     monkeypatch.setattr(CardAuthenticator, "authenticate", broken)
+    monkeypatch.setattr(CardAuthenticator, "certificate", lambda self: (None, "a" * 64))
     env = {"NGARI_OPERATOR_AUTH": "card"}
     with pytest.raises(OperatorAuthError) as caught:
         keys_cli.operator_gate("export-recovery", store, env, str(pin))

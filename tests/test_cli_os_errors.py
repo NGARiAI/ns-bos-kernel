@@ -62,14 +62,16 @@ def test_a_key_file_this_user_cannot_see_is_named(store, capsys, monkeypatch, co
 def test_card_check_reports_a_file_it_cannot_use(store, tmp_path, capsys, monkeypatch):
     from core.kernel.data_plane.operator_auth import CardAuthenticator
 
-    def denied(self, store, pin):
+    def denied(self, store, pin, command=None, expect=None, proof_for=None):
         raise PermissionError(13, "Permission denied", "/dev/bus/usb/001/004")
 
     monkeypatch.setattr(CardAuthenticator, "check", denied)
+    monkeypatch.setattr(CardAuthenticator, "certificate", lambda self: (None, "a" * 64))
     pin = tmp_path / "pin"
     pin.write_text("123456\n")
+    pin.chmod(0o600)
     assert keys_cli.cli(["card-check", "--pin-file", str(pin)], _env(store)) == 1
-    assert capsys.readouterr().err.strip() == (
+    assert capsys.readouterr().err.strip().splitlines()[-1] == (
         f"card-check: /dev/bus/usb/001/004: Permission denied{OWNER_HINT}"
     )
 
@@ -93,9 +95,9 @@ def _as_other_user(store):
     ids=" ".join,
 )  # fmt: skip
 def test_every_command_run_as_another_user_fails_cleanly(store, command):
-    prefix = _as_other_user(store)
     env = {**os.environ, "NGARI_DATA_DIR": str(store.parent), "HOME": str(store.parent)}
     try:
+        prefix = _as_other_user(store)
         run = subprocess.run(
             [*prefix, sys.executable, "-m", "core.kernel", *command], cwd=REPO_ROOT,
             env=env, capture_output=True, text=True, timeout=60, check=False,

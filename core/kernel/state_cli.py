@@ -26,11 +26,12 @@ from agent_runtime import (
     encrypt_state_enabled,
     sealed_state,
 )
+from data_plane import fips
 from data_plane.keys import KeyProviderError
 from data_plane.keys_cli import (
     MigrationError,
     _record,
-    current_key,
+    current_keys,
     describe_os_error,
     operator_actor,
     operator_gate,
@@ -131,7 +132,7 @@ def _check_key_ids(agents: Path, cipher) -> None:
     others = {}
     for path in (registry, tasks, *_messages(agents / "comm", True)):
         key_id = _sealed_key_id(_read_bytes(path))
-        if key_id is not None and key_id != cipher.key_id:
+        if key_id is not None and not cipher.opens(key_id):
             others.setdefault(key_id, []).append(path.name)
     if others:
         names = sum(len(v) for v in others.values())
@@ -198,7 +199,7 @@ def _convert_messages(
                 continue
         else:
             try:
-                _write_synced(target, _seal(raw, cipher) if encrypt else raw)
+                _write_synced(target, _seal(raw, cipher, target) if encrypt else raw)
             except OSError as exc:
                 problems.append(
                     f"comm/{name}: {target.name} could not be written "
@@ -234,8 +235,8 @@ def convert(
             "state from memory"
         )
     try:
-        key = current_key(store, environ)
-        cipher = StateCipher(key)
+        keys = current_keys(store, environ)
+        cipher = StateCipher.of(keys.state, keys.state_id, keys.state_older)
         _check_key_ids(agents, cipher)
         problems = []
         verb, action = (
@@ -263,8 +264,8 @@ def convert(
                     "and the kernel sets it aside at start"
                 )
                 continue
-            _write_durably(path, _seal(raw, cipher) if encrypt else raw)
-            _record(store, key, action, actor, path.name, {"bytes": len(raw)})
+            _write_durably(path, _seal(raw, cipher, path) if encrypt else raw)
+            _record(store, keys.audit, action, actor, path.name, {"bytes": len(raw)})
             lines.append(f"{path.name}: {verb} ({len(raw)} bytes)")
         progress = [0]
         try:
@@ -273,7 +274,7 @@ def convert(
             # What was done is recorded even when a directory sync stops the run.
             moved = progress[0]
             if moved:
-                _record(store, key, action, actor, "comm", {"messages": moved})
+                _record(store, keys.audit, action, actor, "comm", {"messages": moved})
             lines.append(f"comm/: {moved} message{'s' if moved != 1 else ''} {verb}")
     finally:
         lock.close()
@@ -304,6 +305,78 @@ def convert(
     return lines, problems
 
 
+def rewrite(
+    data_dir: Path,
+    environ: Mapping[str, str],
+    actor: str = "local",
+    hold_lock: Callable | None = None,
+    lines: list[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Re-encrypt under the state key in use every encrypted state file an
+    older state key wrote: the registry, the task file and each message.
+    Each is opened under the key its id names, sealed under the key in use,
+    read back, and put in place of the old file in one rename. A file
+    already under the key in use is passed over, so a run that was stopped
+    is finished by running it again. Returns (lines, problems); a problem
+    is a file left as it was."""
+    lines = [] if lines is None else lines
+    store = sovereign_dir(environ, str(data_dir))
+    agents = data_dir / "agents"
+    lock = (hold_lock or _kernel_lock)(data_dir)
+    if lock is None:
+        raise MigrationError(
+            f"a kernel is running on {data_dir}; stop it first, it rewrites agent "
+            "state from memory"
+        )
+    problems = []
+    counts = {"rewritten": 0, "already": 0, "unreadable": 0}
+    try:
+        keys = current_keys(store, environ)
+        cipher = StateCipher.of(keys.state, keys.state_id, keys.state_older)
+        _check_key_ids(agents, cipher)
+        registry, tasks = _state_files(agents)
+        try:
+            for path in (registry, tasks, *_messages(agents / "comm", True)):
+                key_id = _sealed_key_id(_read_bytes(path))
+                if key_id is None:
+                    continue  # absent, or in the clear: not this command's
+                if key_id == cipher.key_id:
+                    counts["already"] += 1
+                    continue
+                try:
+                    raw = _open_state(path, cipher)[0]
+                except (ValueError, RecursionError, StateKeyError) as exc:
+                    counts["unreadable"] += 1
+                    problems.append(
+                        f"{path.relative_to(agents).as_posix()}: cannot be read "
+                        f"({type(exc).__name__}); left as is"
+                    )
+                    continue
+                _write_durably(path, _seal(raw, cipher, path))
+                counts["rewritten"] += 1
+        finally:
+            # What was done is recorded even when the run stops on an error.
+            if counts["rewritten"]:
+                _record(
+                    store, keys.audit, "state_rewritten", actor, cipher.key_id,
+                    dict(counts),
+                )  # fmt: skip
+            lines.append(
+                f"{counts['rewritten']} rewritten under state key {cipher.key_id}, "
+                f"{counts['already']} already under it, "
+                f"{counts['unreadable']} that could not be read."
+            )
+    finally:
+        lock.close()
+    if not problems and not counts["unreadable"]:
+        from data_plane.keys_cli import _holder, _retire_hint
+
+        provider = _holder(store, environ)
+        if provider.has_keystore():
+            lines[-1:-1] = _retire_hint(provider.open_keystore(), "state")
+    return lines, problems
+
+
 def _kernel_lock(data_dir: Path):
     from core.kernel import _hold_instance_lock
 
@@ -329,6 +402,10 @@ def cli(
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status", help="show what agent state is encrypted; reads no key")
     sub.add_parser("encrypt", help="encrypt all agent state, messages included")
+    sub.add_parser(
+        "rewrite",
+        help="re-encrypt under the state key in use what an older state key wrote",
+    )
     decrypt = sub.add_parser(
         "decrypt", help="decrypt all agent state, for going back to plaintext"
     )
@@ -346,6 +423,7 @@ def cli(
         return 0
     lines: list[str] = []
     try:
+        fips.require(env)
         actor = "local"
         if args.command == "decrypt":
             store = sovereign_dir(env, str(data_dir))
@@ -355,9 +433,12 @@ def cli(
             if operator:
                 actor = operator_actor(operator)
                 print(operator_line(operator))
-        _, problems = convert(
-            data_dir, env, args.command == "encrypt", actor, hold_lock, lines
-        )
+        if args.command == "rewrite":
+            _, problems = rewrite(data_dir, env, actor, hold_lock, lines)
+        else:
+            _, problems = convert(
+                data_dir, env, args.command == "encrypt", actor, hold_lock, lines
+            )
     except (MigrationError, KeyProviderError) as exc:
         for line in lines:
             print(line)

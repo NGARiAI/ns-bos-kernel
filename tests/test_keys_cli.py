@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from cryptography.fernet import Fernet
 
-from core.kernel.data_plane import SovereignDataPlane, keys_cli
+from core.kernel.data_plane import SovereignDataPlane, fips, keys_cli
 from core.kernel.data_plane.keys import KeyProviderError
 from core.kernel.data_plane.keys_cli import MigrationError, migrate, status
 from core.kernel.data_plane.tpm import TPMKeyProvider
@@ -181,8 +181,17 @@ def test_status_reads_without_writing(soft_tpm, tmp_path):
         "selected_provider": "tpm2",
         "master_key": {"present": True, "mode": "0o600"},
         "sealed_key": {"present": False, "mode": None, "pcrs": None},
+        "keystore": {
+            "present": False,
+            "mode": None,
+            "contents": None,
+            "recovery_bundle": None,
+            "sealed_kek": {"present": False, "mode": None, "pcrs": None},
+        },
         "encrypted_files": 2,
+        "fips": fips.probe({}),
     }
+    assert facts["fips"]["required"] is False
     assert _tree(store) == before
     assert not (store / "audit").exists()
 
@@ -220,3 +229,28 @@ def test_python_dash_m_runs_the_keys_command(tmp_path):
     assert run.returncode == 0, run.stderr
     assert json.loads(run.stdout)["master_key"]["present"] is True
     assert not (tmp_path / "data" / "logs").exists()
+
+
+def test_one_record_no_key_opens_does_not_stop_a_key_being_sealed(soft_tpm, tmp_path):
+    key = Fernet.generate_key()
+    foreign = Fernet(Fernet.generate_key()).encrypt(b"x")
+    store = _store(
+        tmp_path, key, {"a.enc": foreign, "b.enc": Fernet(key).encrypt(b"y")}
+    )
+    lines = migrate(store, _env(soft_tpm))
+    assert "unseal matches; decrypts b.enc" in lines[0]
+    assert TPMKeyProvider(store / "keys", tcti=soft_tpm).load_or_create() == key
+
+
+def test_a_key_that_opens_none_of_the_stored_records_is_not_sealed(soft_tpm, tmp_path):
+    foreign = {
+        n: Fernet(Fernet.generate_key()).encrypt(b"x") for n in ("a.enc", "b.enc")
+    }
+    store = _store(tmp_path, Fernet.generate_key(), foreign)
+    before = _tree(store)
+    with pytest.raises(
+        MigrationError,
+        match=r"does not decrypt any of the 2 stored records \(a\.enc first\)",
+    ):
+        migrate(store, _env(soft_tpm))
+    assert _tree(store) == before

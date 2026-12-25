@@ -6,10 +6,14 @@ BwrapSandbox: Linux namespace isolation via bubblewrap:
 - Runs as nobody (uid 65534)
 - Read-only system filesystem, writable /tmp
 - No network access
-- Optional seccomp-bpf syscall filtering (restricted / strict profiles)
+- A seccomp-bpf filter on every run: `restricted` by default, `strict`, or
+  the `allowlist` level that kills on any call it does not name
+- Limits on time, CPU time, output, memory, file size, processes and open
+  files, and a cgroup for each run where NGARI_SANDBOX_CGROUP names one
 
-Falls back to a subprocess execution with Python import/function gates
-when bubblewrap is unavailable.
+Without bubblewrap, agent code is refused when air-gap mode is on or
+NGARI_SANDBOX_REQUIRE_BWRAP=1. Otherwise it runs in a plain subprocess with
+the same filter and limits and no namespaces (docs/SANDBOX.md).
 
 Usage:
     from core.kernel.sandbox import BwrapSandbox, get_sandbox

@@ -9,33 +9,40 @@ The key passes through tool stdin and stdout only: never argv, never a file,
 never a log line or an exception. A sealed key is bound to the chip's owner
 seed. A replaced board or a reset owner hierarchy makes it unrecoverable
 without a recovery bundle.
+
+A new store gets a keystore at its first start: random records, state and
+audit keys, wrapped under a random key-encryption key sealed in kek.sealed.
+A store that holds anything already is started as it was made.
 """
 
 import base64
 import binascii
 import contextlib
+import fcntl
 import grp
 import hmac
 import json
+import logging
 import math
 import os
 import pwd
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import final
 
-from cryptography.fernet import Fernet
-
+from . import keystore, rng
 from .keys import (
     PROVIDER_ENV,
     SEALED_NAME,
     KeyNotProvisionedError,
     KeyProvider,
     KeyProviderError,
+    WorkingKeys,
     _sync_directory,
     _write_synced,
     make_private_dir,
@@ -43,17 +50,62 @@ from .keys import (
     validate_key,
 )
 
+logger = logging.getLogger(__name__)
+
 TCTI_ENV = "NGARI_TPM_TCTI"
 TIMEOUT_ENV = "NGARI_TPM_TIMEOUT"
 DEFAULT_TCTI = "device:/dev/tpmrm0"
 DEFAULT_TIMEOUT = 30.0
 FORMAT_VERSION = 1
+# A keystore's key-encryption key is sealed in a file of its own, in the
+# same format under another version number, so neither is taken for the other.
+KEK_NAME = "kek.sealed"
+KEK_FORMAT_VERSION = 2
+LOCK_NAME = keystore.LOCK_NAME
+# A new store's first keystore, written here before the audit log records it
+# and moved to keystore.json after: the log never names a keystore whose
+# keys are not on disk.
+FIRST_NAME = "keystore.json.first"
+# What a first start that was killed while it wrote one of its two files
+# leaves beside them: the name the file is written under before it is linked
+# into place. Such a file is in use by nothing.
+_LEFT_TEMPORARY = re.compile(
+    r"\.(?:kek\.sealed|keystore\.json\.first)\.[0-9]+\.[0-9a-f]{8}\.tmp"
+)
+# How to go on when what a cut-short first start left cannot be opened.
+# Moving one file aside alone gives a store no start accepts: the audit log
+# may hold an entry under the audit key the keystore held.
+_CUT_SHORT = (
+    'see "A tpm2 first start that was cut short" in docs/KEY_PROVIDERS.md; moving '
+    "this file aside alone does not make a store that starts."
+)
+# Where an operator goes when a store holds what a key made and no key is
+# in its keys directory.
+_KEYS_LOST = 'see "A tpm2 first start that was cut short" in docs/KEY_PROVIDERS.md.'
+# The most that is read of a sealed file: one is a few hundred bytes.
+MAX_SEALED_BYTES = 64 * 1024
+# The passphrase provider's salt file: a keystore beside it is not this
+# provider's to open or to seal a key for.
+PASSPHRASE_SALT_NAME = "kek.passphrase.json"
+# What is a key of a store made another way, as far as a first start is
+# concerned: a file under one of these names.
+_OTHER_KEYS = frozenset(
+    {"master.key", SEALED_NAME, keystore.FILE_NAME, PASSPHRASE_SALT_NAME}
+)
 
 # Pinned so that a tpm2-tools upgrade cannot change the parent and orphan the
 # sealed key. Changing any of these values orphans every key sealed before.
 PRIMARY_TEMPLATE = (
     "-C", "o", "-g", "sha256", "-G", "ecc256:null:aes128cfb", "-a",
     "fixedtpm|fixedparent|sensitivedataorigin|userwithauth|noda|restricted|decrypt",
+)  # fmt: skip
+# The node's signing key: an ECDSA P-256 primary under the owner hierarchy.
+# The chip derives a primary from its seed and this template, so the same key
+# comes back each time it is made and nothing is stored, in the chip or on
+# disk. It signs and does nothing else; the storage primary cannot sign.
+NODE_KEY_TEMPLATE = (
+    "-C", "o", "-g", "sha256", "-G", "ecc256:ecdsa-sha256:null", "-a",
+    "fixedtpm|fixedparent|sensitivedataorigin|userwithauth|noda|sign",
 )  # fmt: skip
 SEALED_ATTRIBUTES = "fixedtpm|fixedparent|userwithauth|noda"
 # With a PCR policy the key opens only through a policy session: no auth value.
@@ -71,6 +123,7 @@ TOOLS = (
     "tpm2_startauthsession",
     "tpm2_policypcr",
     "tpm2_getcap",
+    "tpm2_sign",
 )
 
 _PROPERTY = re.compile(
@@ -126,6 +179,42 @@ def parse_identity(getcap: str) -> dict:
     }
 
 
+def _word_text(raw: str, *, padded_only: bool) -> str | None:
+    """The ASCII of a 32-bit property word given as 0x..., or None when it is
+    not one. With padded_only only trailing NUL and space padding is dropped,
+    and a NUL left in the text (a leading or embedded one) gives None;
+    otherwise every NUL is dropped."""
+    try:
+        if not raw.lower().startswith("0x"):
+            return None
+        data = int(raw, 16).to_bytes(4, "big")
+        if not padded_only:
+            return data.replace(b"\0", b"").decode("ascii")
+        data = data.rstrip(b"\0 ")
+        return None if b"\0" in data else data.decode("ascii")
+    except (ValueError, OverflowError, UnicodeDecodeError):
+        return None
+
+
+def parse_maker(getcap: str) -> dict | None:
+    """The TPM's manufacturer ID and vendor string from `tpm2_getcap
+    properties-fixed` output, or None when the manufacturer is not there. Both
+    are read from the raw words, not from the quoted text: the ID is
+    TPM2_PT_MANUFACTURER with its trailing NUL and space padding dropped (a
+    leading or embedded NUL is not an ID), and the vendor string is
+    TPM2_PT_VENDOR_STRING_1 to 4 joined, with runs of spaces made one."""
+    words = {name: raw for name, raw, _ in _PROPERTY.findall(getcap)}
+    ident = _word_text(words.get("TPM2_PT_MANUFACTURER", ""), padded_only=True)
+    if not ident or not ident.isprintable():
+        return None
+    parts = [
+        _word_text(words.get(f"TPM2_PT_VENDOR_STRING_{i}", "0x0"), padded_only=False)
+        for i in range(1, 5)
+    ]
+    vendor = " ".join(("".join(p or "" for p in parts)).split())
+    return {"id": ident, "vendor": vendor}
+
+
 def parse_pcrs(value: str | None) -> str | None:
     """A PCR selection in the sha256 bank ("sha256:7" or "sha256:0,7"), or None.
 
@@ -145,6 +234,14 @@ def parse_pcrs(value: str | None) -> str | None:
     if len(set(indexes)) != len(indexes):
         raise KeyProviderError(f"PCR selection repeats a PCR: {value!r}")
     return value
+
+
+def chosen_pcrs(value: str | None) -> str | None:
+    """The PCR selection a setting asks for: "none", like no value, asks for
+    no PCR policy."""
+    if value is not None and value.strip().lower() == "none":
+        return None
+    return parse_pcrs(value)
 
 
 def resource_managed(tcti: str) -> bool:
@@ -202,7 +299,11 @@ def _error_line(stderr: bytes, secret: bytes | None) -> str:
     return "".join(ch if ch.isprintable() else "?" for ch in line)[:200]
 
 
-class TPMKeyProvider(KeyProvider):
+class KeystoreInPlace(KeyProviderError):
+    """The store's keys are in a keystore: there is no single master key."""
+
+
+class TPMKeyProvider(keystore.KeystoreHolder, KeyProvider):
     """Fernet key sealed to a TPM 2.0. Fails closed: there is no fallback."""
 
     name = "tpm2"
@@ -213,13 +314,37 @@ class TPMKeyProvider(KeyProvider):
         *,
         tcti: str = DEFAULT_TCTI,
         timeout: float = DEFAULT_TIMEOUT,
+        sealed_name: str = SEALED_NAME,
+        version: int = FORMAT_VERSION,
     ):
         self.keys_dir = Path(keys_dir)
-        self.sealed_file = self.keys_dir / SEALED_NAME
+        self.sealed_file = self.keys_dir / sealed_name
+        self.version = version
+        self.keystore_file = self.keys_dir / keystore.FILE_NAME
+        self.kek_file = self.keys_dir / KEK_NAME
         self.plain_file = self.keys_dir / "master.key"
         self.tcti = tcti
         self.timeout = timeout
         self._unsealed = False
+        # What the TPM named as its maker in the session of the last unseal
+        # this provider made: {"id", "vendor"}, or None when none was read.
+        # It is read inside that session and never asks the TPM again.
+        self.tpm_maker: dict | None = None
+        # The PCR selection a new store's key-encryption key is sealed
+        # under, as the setting gives it. Read only when a store is made.
+        self.first_pcrs: str | None = None
+        # Set by the data plane. announce(sha256, serial, audit key, reason)
+        # is called before a keystore this provider makes is put in place,
+        # so it is in the audit log first. store_holds() says what the
+        # store holds outside the keys directory, or None for nothing, and
+        # raises KeyProviderError when it cannot tell. store_accepts(keys)
+        # raises KeyProviderError when a first keystore found in place is not
+        # this store's: its audit key does not check every MAC in the log, or
+        # the stored records do not open under its records key. With any of
+        # the three unset no keystore is made: nothing would record it.
+        self.announce = None
+        self.store_holds = None
+        self.store_accepts = None
 
     @classmethod
     def from_env(
@@ -236,7 +361,9 @@ class TPMKeyProvider(KeyProvider):
             raise KeyProviderError(
                 f"{TIMEOUT_ENV} must be a positive number of seconds, got {raw!r}"
             )
-        return cls(keys_dir, tcti=tcti, timeout=timeout)
+        provider = cls(keys_dir, tcti=tcti, timeout=timeout)
+        provider.first_pcrs = env.get(PCRS_ENV)
+        return provider
 
     def __repr__(self) -> str:
         return f"TPMKeyProvider({str(self.keys_dir)!r}, tcti={self.tcti!r})"
@@ -244,9 +371,17 @@ class TPMKeyProvider(KeyProvider):
     # -- KeyProvider ---------------------------------------------------------
 
     def load_or_create(self, *, may_create: bool = True) -> bytes:
+        self._no_keystore()
         blob = self._read_blob()
         if blob is not None:
             key = self._unseal(blob)
+            # Still the store's key only if no keystore took its place while
+            # it was being unsealed.
+            self._no_keystore()
+        elif self.has_keystore():
+            # A migration finished between the two looks: the sealed master
+            # key was renamed after the keystore was put in place.
+            raise KeystoreInPlace(f"{self.keystore_file} holds this store's keys")
         elif self.plain_file.exists():
             raise KeyProviderError(
                 f"a plaintext key exists at {self.plain_file} and nothing is sealed "
@@ -261,7 +396,352 @@ class TPMKeyProvider(KeyProvider):
         self._unsealed = True
         return key
 
+    # -- a store with a keystore ---------------------------------------------
+
+    def _no_keystore(self) -> None:
+        if self.has_keystore():
+            raise KeystoreInPlace(
+                f"{self.keystore_file} holds this store's keys; there is no "
+                "single master key to return"
+            )
+
+    def kek_holder(self, name: str = KEK_NAME) -> "TPMKeyProvider":
+        """The same TPM holding the keystore's key-encryption key, sealed in
+        its own file as a Fernet-shaped key is (32 bytes in urlsafe base64)."""
+        return TPMKeyProvider(
+            self.keys_dir,
+            tcti=self.tcti,
+            timeout=self.timeout,
+            sealed_name=name,
+            version=KEK_FORMAT_VERSION,
+        )
+
+    def kek_from(self, path: Path) -> bytes:
+        """The key-encryption key sealed in path, unsealed on this TPM."""
+        holder = self.kek_holder(path.name)
+        try:
+            key = base64.urlsafe_b64decode(holder.unseal())
+            self.tpm_maker = holder.tpm_maker
+            return key
+        except KeyNotProvisionedError:
+            # Not "no key yet": the keystore is there and its key is not.
+            if (self.keys_dir / PASSPHRASE_SALT_NAME).exists():
+                raise KeyProviderError(
+                    f"{self.keystore_file} is a passphrase store's: "
+                    f"{PASSPHRASE_SALT_NAME} is there and no sealed key-encryption "
+                    f"key. Start with {PROVIDER_ENV}=passphrase."
+                ) from None
+            raise KeyProviderError(
+                f"{self.keystore_file} is in place and the sealed key-encryption "
+                f"key it needs is not at {holder.sealed_file}. Restore it from a "
+                "recovery bundle."
+            ) from None
+
+    def prepare_kek(self, new_passphrase: bytes | None = None):
+        """A new random key-encryption key, and how to hold it: write()
+        seals it beside the one in use, under the same PCR selection, and
+        read_back() unseals what was written."""
+        new = keystore.new_kek()
+        pending = self.kek_holder(self.next_kek_file().name)
+
+        def write() -> None:
+            sealed = base64.urlsafe_b64encode(new)
+            in_effect, made = pending.seal(sealed, self.kek_holder().pcrs())
+            if not made or not hmac.compare_digest(in_effect, sealed):
+                raise KeyProviderError(f"{pending.sealed_file} already exists")
+
+        return new, write, lambda: self.kek_from(pending.sealed_file)
+
+    def fresh(self) -> "TPMKeyProvider":
+        return TPMKeyProvider(
+            self.keys_dir,
+            tcti=self.tcti,
+            timeout=self.timeout,
+            sealed_name=self.sealed_file.name,
+            version=self.version,
+        )
+
+    def unseal_kek(self) -> bytes:
+        """The key-encryption key sealed in kek.sealed, unsealed on this TPM."""
+        return self.kek_from(self.kek_file)
+
+    def working_keys(self, *, may_create: bool = True) -> WorkingKeys:
+        self._first_start(may_create)
+        if not self.has_keystore():
+            try:
+                return super().working_keys(may_create=may_create)
+            except KeystoreInPlace:
+                pass  # a migration finished meanwhile: the keystore it is
+        keys = keystore.working_keys(self.open_keystore())
+        self._unsealed = True
+        return keys
+
+    # -- a new store's first keystore ------------------------------------------
+
+    def _first_start_files(self) -> set[str] | None:
+        """Which of the two files a first start writes before its keystore
+        is in place are in the keys directory, or None when a key of a store
+        made another way is: a plaintext or a sealed master key, a keystore,
+        or a passphrase salt. Any other file, a kept copy of a key under
+        another name for one, is no key: the lock file, a temporary file a
+        killed first start left and every such file count for nothing."""
+        try:
+            names = os.listdir(self.keys_dir)
+        except FileNotFoundError:
+            return set()
+        except OSError as exc:
+            raise KeyProviderError(
+                f"cannot list the keys directory: {exc.strerror}"
+            ) from None
+        found = set()
+        for name in names:
+            if name in (KEK_NAME, FIRST_NAME):
+                self._regular_file(name)
+                found.add(name)
+            elif name in _OTHER_KEYS:
+                self._regular_file(name)
+                return None
+        return found
+
+    def _regular_file(self, name: str) -> None:
+        """Refuse a key's name that is not a regular file: a link, a
+        directory or a device under it. No key is made beside one, since
+        the checks that look for a key follow a link and a dangling one
+        shows nothing."""
+        try:
+            found = os.lstat(self.keys_dir / name)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise KeyProviderError(f"cannot look at {name}: {exc.strerror}") from None
+        if not stat.S_ISREG(found.st_mode):
+            raise KeyProviderError(
+                f"{name} in the keys directory is not a regular file (it is a "
+                "link, a directory or a device). No key is made beside it. If it "
+                "is not a key, move it aside by hand."
+            )
+
+    def _first_start(self, may_create: bool) -> None:
+        """Give a new store its first keystore, or finish the one a first
+        start that was cut short left. Nothing is done for a store that is
+        not a new one: it is then started as it was made.
+
+        A store is new when the data plane says it holds nothing a key made
+        (no stored record, no encrypted agent state, no keyed audit entry)
+        and the keys directory holds no key. A sealed key-encryption key or
+        a first keystore found there was left by a first start: it is
+        finished with those same keys or refused, and no key is made in
+        their place. A first keystore is finished whether or not a key may
+        be made, since finishing makes none: a start that counts a record
+        the cut-short one wrote must still move it into place."""
+        if None in (self.announce, self.store_holds, self.store_accepts):
+            return
+        files = self._first_start_files()
+        if files is None or (not may_create and FIRST_NAME not in files):
+            return
+        if FIRST_NAME not in files:
+            # Asked before anything is written, so a store that is refused
+            # is left as it was: no lock file, no temporary file removed.
+            # Asked again under the lock.
+            held = self.store_holds()
+            if held is not None:
+                raise self._keys_lost(held, bool(files))
+        try:
+            make_private_dir(self.keys_dir)
+            fd = os.open(self.keys_dir / LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as exc:
+            raise KeyProviderError(
+                f"cannot use the keys directory: {exc.strerror}"
+            ) from None
+        try:
+            # One maker at a time: the sealed key and the keystore go together.
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            # Looked at again under the lock: a key or a keystore another
+            # process put there meanwhile is the store's, and is started on.
+            left = self._first_start_files()
+            if left is None or (not may_create and FIRST_NAME not in left):
+                return
+            self._remove_left_temporaries()
+            first = self.keys_dir / FIRST_NAME
+            if FIRST_NAME in left:
+                # Written by a first start that was cut short, which may
+                # have recorded it: it is finished, never replaced.
+                data, store = self._left_first(first, KEK_NAME in left)
+                # Another store's first keystore, put here with its sealed
+                # key, opens and is not this store's: it is put in place only
+                # when everything this store holds is under its keys.
+                self.store_accepts(keystore.working_keys(store))
+            else:
+                held = self.store_holds()
+                if held is not None:
+                    raise self._keys_lost(held, bool(left))
+                kek = self._left_kek() if left else self._seal_first_kek()
+                store = keystore.create(keystore.make_key(p) for p in keystore.PURPOSES)
+                data = keystore.dump(store, kek)
+                try:
+                    publish_new_file(first, data)
+                except OSError as exc:
+                    raise KeyProviderError(
+                        f"cannot write {FIRST_NAME}: {exc.strerror}"
+                    ) from None
+            self.announce(
+                keystore.digest(data), store.serial,
+                keystore.working_keys(store).audit, "created",
+            )  # fmt: skip
+            try:
+                os.replace(first, self.keystore_file)
+            except OSError as exc:
+                raise KeyProviderError(
+                    f"cannot write {keystore.FILE_NAME}: {exc.strerror}"
+                ) from None
+            try:
+                _sync_directory(self.keys_dir)
+            except OSError as exc:
+                # In place, and recorded: the kernel runs on it. A power cut
+                # before the directory reaches the disk leaves the file at
+                # its first name, and the next start moves it again.
+                logger.warning(
+                    "%s is in place and the keys directory could not be synced: %s",
+                    keystore.FILE_NAME, exc.strerror,
+                )  # fmt: skip
+            logger.warning(
+                "this store starts on a new keystore, and no recovery bundle of "
+                "its key-encryption key exists: run `keys export-recovery` and "
+                "keep the bundle off this machine"
+            )
+        finally:
+            os.close(fd)
+
+    def _remove_left_temporaries(self) -> None:
+        """Remove what a killed first start left under a temporary name:
+        regular files of this user whose whole name is one a first start
+        gives. Called with the lock held, which the writer of such a file
+        holds as long as it runs."""
+        try:
+            names = os.listdir(self.keys_dir)
+        except OSError as exc:
+            raise KeyProviderError(
+                f"cannot list the keys directory: {exc.strerror}"
+            ) from None
+        for name in names:
+            if not _LEFT_TEMPORARY.fullmatch(name):
+                continue
+            path = self.keys_dir / name
+            try:
+                found = os.lstat(path)
+                if stat.S_ISREG(found.st_mode) and found.st_uid == os.geteuid():
+                    os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise KeyProviderError(
+                    f"cannot remove a file a killed first start left: {exc.strerror}"
+                ) from None
+
+    def _seal_first_kek(self) -> bytes:
+        """Seal a new key-encryption key in kek.sealed, under the PCR
+        selection the setting names, and return it as that file unseals.
+        The selection is checked before any key is made."""
+        pcrs = chosen_pcrs(self.first_pcrs)
+        if pcrs:
+            problem = missing_pcr_bank(pcrs, self.identity()["pcr_banks"])
+            if problem:
+                raise KeyProviderError(f"{problem}. No key was made.")
+        kek = keystore.new_kek()
+        self.kek_holder().seal(base64.urlsafe_b64encode(kek), pcrs)
+        if not hmac.compare_digest(self._left_kek(), kek):
+            raise KeyProviderError(
+                f"{KEK_NAME} does not hold the key this start sealed: another "
+                "process wrote it meanwhile"
+            )
+        return kek
+
+    def _left_kek(self) -> bytes:
+        """The key-encryption key in kek.sealed while no keystore is in
+        place: the one this start sealed, or one a cut-short start left."""
+        try:
+            return self.kek_from(self.kek_file)
+        except KeyProviderError as exc:
+            raise KeyProviderError(
+                f"{KEK_NAME} holds the key-encryption key of a first start that "
+                f"did not finish, and it does not unseal here: {exc} If it cannot "
+                "be unsealed again, " + _CUT_SHORT
+            ) from None
+
+    def _left_first(self, first: Path, kek_there: bool):
+        """The keystore a cut-short first start left at first, opened with
+        the key-encryption key that start sealed before it."""
+        try:
+            data = keystore.read_regular(first, keystore.MAX_BYTES)
+        except OSError as exc:
+            raise KeyProviderError(
+                f"cannot read {FIRST_NAME}: {exc.strerror}"
+            ) from None
+        if not kek_there:
+            raise KeyProviderError(
+                f"{FIRST_NAME} was left by a first start that was cut short, and "
+                f"the sealed key-encryption key it needs, {KEK_NAME}, is not "
+                "beside it: put that file back. If it is lost, " + _CUT_SHORT
+            )
+        kek = self._left_kek()
+        try:
+            return data, keystore.load(data, kek)
+        except keystore.KeystoreError as exc:
+            raise KeyProviderError(
+                f"{FIRST_NAME} was left by a first start that was cut short and "
+                f"does not open: {exc}. " + _CUT_SHORT
+            ) from None
+
+    def _describe_keystore(self) -> dict:
+        holder = self.kek_holder()
+        modes = []
+        for path in (holder.sealed_file, self.keystore_file):
+            try:
+                modes.append(path.stat().st_mode & 0o777)
+            except OSError:
+                modes.append(None)
+        try:
+            facts = keystore.summary(self.read_keystore())
+        except KeyProviderError:
+            facts = None
+        plaintext = self.plain_file.exists()
+        return {
+            "provider": self.name,
+            "hardware_bound": self.tcti.partition(":")[0] in ("device", "tabrmd"),
+            "at_rest": (
+                "working keys in a keystore, wrapped under a key-encryption key "
+                "sealed to a TPM 2.0 owner-hierarchy key, bound to this chip"
+            ),
+            "tcti": self.tcti,
+            "sealed_file": str(holder.sealed_file),
+            "sealed_file_mode": oct(modes[0]) if modes[0] is not None else None,
+            "keystore_file": str(self.keystore_file),
+            "keystore_file_mode": oct(modes[1]) if modes[1] is not None else None,
+            "keystore": facts
+            and {
+                "serial": facts["serial"],
+                "changed": facts["changed"],
+                "sha256": facts["sha256"],
+                "keys": len(facts["keys"]),
+            },
+            "plaintext_key_present": plaintext,
+            "pcrs": holder._pcrs_quiet(),
+            "unsealed_this_process": self._unsealed,
+            # A change of the key-encryption key that was cut short: the
+            # store opens, and `keys rotate --kek` run again finishes it.
+            "kek_change_pending": self.next_kek_file().exists(),
+            "ok": (
+                modes == [0o600, 0o600]
+                and facts is not None
+                and not plaintext
+                and self._unsealed
+                and not self.next_kek_file().exists()
+            ),
+        }
+
     def describe(self) -> dict:
+        if self.has_keystore():
+            return self._describe_keystore()
         try:
             mode = self.sealed_file.stat().st_mode & 0o777
         except OSError:
@@ -290,6 +770,33 @@ class TPMKeyProvider(KeyProvider):
         facts["pcr_banks"] = parse_pcr_banks(banks.decode(errors="replace"))
         return facts
 
+    # -- the node's signing key ----------------------------------------------
+
+    def node_public_key(self) -> bytes:
+        """The public half of the node's signing key, as PEM. An operator
+        records it off the machine once; what the node signs is checked
+        against that record."""
+        with self._session() as run:
+            run("tpm2_createprimary", "-Q", *NODE_KEY_TEMPLATE, "-c", "node.ctx")
+            run(
+                "tpm2_readpublic", "-Q", "-c", "node.ctx", "-f", "pem", "-o", "node.pem"
+            )
+            return run.read("node.pem")
+
+    def node_sign(self, digest: bytes) -> bytes:
+        """The node key's ECDSA signature over a SHA-256 digest, DER encoded.
+        The private half never leaves the TPM."""
+        if not isinstance(digest, bytes) or len(digest) != 32:
+            raise ValueError("the node key signs a 32-byte SHA-256 digest")
+        with self._session() as run:
+            run("tpm2_createprimary", "-Q", *NODE_KEY_TEMPLATE, "-c", "node.ctx")
+            run.write("digest.bin", digest)
+            run(
+                "tpm2_sign", "-Q", "-c", "node.ctx", "-g", "sha256", "-s", "ecdsa",
+                "-f", "plain", "-d", "-o", "node.sig", "digest.bin",
+            )  # fmt: skip
+            return run.read("node.sig")
+
     def _pcrs_quiet(self) -> str | None:
         try:
             return self.pcrs()
@@ -298,9 +805,36 @@ class TPMKeyProvider(KeyProvider):
 
     # -- sealing -------------------------------------------------------------
 
+    def _keys_lost(self, held: str, left: bool) -> KeyProviderError:
+        """The refusal to make a key for a store that holds what a key made
+        and has none in its keys directory; left when a sealed
+        key-encryption key is there with no keystore."""
+        where = (
+            f"{KEK_NAME} is in the keys directory with no keystore"
+            if left
+            else "the keys directory holds no key"
+        )
+        if os.path.lexists(self.keys_dir / PASSPHRASE_SALT_NAME):
+            where += f" ({PASSPHRASE_SALT_NAME} is a passphrase store's salt file)"
+        return KeyProviderError(
+            f"{where}, and the store holds {held}: the keys it ran on are not on "
+            "disk. Refusing to make new ones. If a recovery bundle of the store "
+            "exists, `keys restore` puts the keys back. If no start of this store "
+            "ever finished, " + (_CUT_SHORT if left else _KEYS_LOST)
+        )
+
     def _provision(self) -> bytes:
-        """Seal a new key. If another process published first, its key wins."""
-        key, _ = self.seal(Fernet.generate_key())
+        """Seal a new master key, unless the store holds what a key made: a
+        key made now would not open it. When the data plane has said how to
+        tell, it is asked first, whatever else the keys directory holds. If
+        another process published first, its key wins."""
+        for name in sorted((*_OTHER_KEYS, KEK_NAME, FIRST_NAME)):
+            self._regular_file(name)
+        if self.store_holds is not None:
+            held = self.store_holds()
+            if held is not None:
+                raise self._keys_lost(held, False)
+        key, _ = self.seal(rng.fernet_key())
         return key
 
     def seal(self, key: bytes, pcrs: str | None = None) -> tuple[bytes, bool]:
@@ -357,7 +891,9 @@ class TPMKeyProvider(KeyProvider):
 
     def _publish_over(self, data: bytes) -> None:
         """Put data in place of the sealed file in a single rename, synced."""
-        tmp = self.sealed_file.with_name(f".{self.sealed_file.name}.{os.getpid()}.new")
+        tmp = self.sealed_file.with_name(
+            f".{self.sealed_file.name}.{os.getpid()}.{rng.random_hex(4)}.new"
+        )
         try:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             _write_synced(fd, data)
@@ -387,7 +923,7 @@ class TPMKeyProvider(KeyProvider):
                 stdin=key, secret=key,
             )  # fmt: skip
             blob = {
-                "version": FORMAT_VERSION,
+                "version": self.version,
                 "parent": parent,
                 "pub": base64.b64encode(run.read("sealed.pub")).decode(),
                 "priv": base64.b64encode(run.read("sealed.priv")).decode(),
@@ -412,6 +948,7 @@ class TPMKeyProvider(KeyProvider):
         return self._unseal(blob)
 
     def _unseal(self, blob: dict) -> bytes:
+        self.tpm_maker = None
         with self._session() as run:
             parent = self._primary(run)
             if not hmac.compare_digest(parent, blob["parent"]):
@@ -423,7 +960,18 @@ class TPMKeyProvider(KeyProvider):
             run.write("sealed.pub", blob["pub"])
             run.write("sealed.priv", blob["priv"])
             key = self._load_and_unseal(run, "sealed.pub", "sealed.priv", blob["pcrs"])
+            self.tpm_maker = self._read_maker(run)
         return validate_key(key)
+
+    @staticmethod
+    def _read_maker(run: "_Session") -> dict | None:
+        """The TPM's manufacturer, read in the session that has just
+        unsealed. A read that fails gives None and never fails the unseal."""
+        try:
+            fixed = run("tpm2_getcap", "properties-fixed", secret_out=True)
+            return parse_maker(fixed.decode(errors="replace"))
+        except KeyProviderError:
+            return None
 
     @staticmethod
     def _primary(run: "_Session") -> str:
@@ -450,7 +998,7 @@ class TPMKeyProvider(KeyProvider):
 
     def _read_blob(self) -> dict | None:
         try:
-            raw = self.sealed_file.read_bytes()
+            raw = keystore.read_regular(self.sealed_file, MAX_SEALED_BYTES)
         except FileNotFoundError:
             return None
         except OSError as exc:
@@ -458,8 +1006,10 @@ class TPMKeyProvider(KeyProvider):
                 f"cannot read {self.sealed_file}: {exc.strerror}"
             ) from None
         try:
+            if len(raw) > MAX_SEALED_BYTES:
+                raise ValueError("too large")
             blob = json.loads(raw)
-            if not isinstance(blob, dict) or blob.get("version") != FORMAT_VERSION:
+            if not isinstance(blob, dict) or blob.get("version") != self.version:
                 raise ValueError("unknown format version")
             parsed = {
                 "parent": str(bytes.fromhex(blob["parent"]).hex()),

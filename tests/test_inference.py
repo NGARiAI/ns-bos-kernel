@@ -1,6 +1,7 @@
 """Inference clients against a fake HTTP layer: no engine, no network."""
 
 import json
+import sys
 
 import pytest
 import requests
@@ -15,6 +16,14 @@ from core.kernel.inference import (
     OllamaInterface,
     VLLMInterface,
 )
+
+# Parameters that take any object: for tests of the loop, not of the check.
+ANY_OBJECT = {"type": "object", "additionalProperties": True}
+ADD_AB = {
+    "type": "object",
+    "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+    "required": ["a", "b"],
+}
 
 
 class Response:
@@ -146,6 +155,19 @@ def test_pull_and_delete_report_the_status(http, monkeypatch):
     assert ollama.delete_model("m") is False
 
 
+def test_pull_and_delete_that_cannot_reach_the_engine_report_failure(http, monkeypatch):
+    monkeypatch.setenv("NGARI_AIR_GAP", "0")
+    http.ollama_up()
+    ollama = OllamaInterface()
+    assert ollama.available
+    assert ollama.pull_model("m") is False
+    assert ollama.delete_model("m") is False
+    assert [(m, p) for m, p, _b in http.calls if p in ("/api/pull", "/api/delete")] == [
+        ("POST", "/api/pull"),
+        ("DELETE", "/api/delete"),
+    ]
+
+
 def test_pull_is_refused_under_the_air_gap_even_on_loopback(http, monkeypatch):
     monkeypatch.delenv("NGARI_AIR_GAP", raising=False)
     http.ollama_up()
@@ -263,7 +285,9 @@ def test_chat_with_tools_runs_the_loop(http):
 
     inference.set_tool_dispatcher(dispatcher)
     try:
-        tools = [{"type": "function", "function": {"name": "add"}}]
+        tools = [
+            {"type": "function", "function": {"name": "add", "parameters": ADD_AB}}
+        ]
         result = OllamaInterface().chat_with_tools(
             "m", [{"role": "user", "content": "1+2"}], tools
         )
@@ -280,12 +304,13 @@ def test_chat_with_tools_runs_the_loop(http):
     [
         {"message": {"content": '{"name": "Alice", "age": 30}'}},
         {"message": {"content": 'Done. {"name": "delete_everything", "arguments": {}}'}},
-        {"message": {"content": "", "tool_calls": [
-            {"function": {"name": "delete_everything", "arguments": {}}}]}},
     ],
-    ids=["data-with-a-name-key", "injected-text", "native-undeclared"],
+    ids=["data-with-a-name-key", "injected-text"],
 )  # fmt: skip
-def test_only_declared_tools_reach_the_dispatcher(http, reply, caplog):
+def test_text_naming_no_declared_tool_is_an_answer(http, reply, caplog):
+    # A native call to an undeclared tool is a refusal
+    # (tests/test_schema_check.py); text is a call only when it names a
+    # declared tool.
     http.ollama_up()
     http.routes[("POST", "/api/chat")] = Response(body=reply)
     dispatched = []
@@ -299,7 +324,7 @@ def test_only_declared_tools_reach_the_dispatcher(http, reply, caplog):
         inference.set_tool_dispatcher(None)
     assert dispatched == []
     assert result == {"content": reply["message"]["content"], "tool_calls": []}
-    assert "undeclared tool" in caplog.text
+    assert "refused" not in caplog.text
 
 
 def test_a_declared_call_in_text_is_still_dispatched(http):
@@ -316,7 +341,7 @@ def test_a_declared_call_in_text_is_still_dispatched(http):
         lambda calls: dispatched.append(calls) or [{"role": "tool", "content": "1"}]
     )
     try:
-        tools = [{"name": "add"}]  # bare form is accepted too
+        tools = [{"name": "add", "parameters": ANY_OBJECT}]  # bare form is accepted too
         OllamaInterface().chat_with_tools(
             "m", [{"role": "user", "content": "x"}], tools
         )
@@ -399,7 +424,7 @@ def test_tool_call_ids_are_unique():
 
 # -- chat_with_tools edges ---------------------------------------------------------
 
-ADD = [{"type": "function", "function": {"name": "add"}}]
+ADD = [{"type": "function", "function": {"name": "add", "parameters": ANY_OBJECT}}]
 
 
 def _call(args):
@@ -611,7 +636,9 @@ def test_null_content_beside_native_tool_calls_still_dispatches(http):
         lambda calls: [{"role": "tool", "content": "{}"} for _ in calls]
     )
     try:
-        tools = [{"type": "function", "function": {"name": "t"}}]
+        tools = [
+            {"type": "function", "function": {"name": "t", "parameters": ANY_OBJECT}}
+        ]
         result = OllamaInterface().chat_with_tools("m", [], tools)
     finally:
         inference.set_tool_dispatcher(None)
@@ -749,12 +776,13 @@ def test_a_failed_later_round_keeps_the_history_of_what_ran(ollama):
     assert out["tool_calls"] == [{"name": "add", "arguments": {"a": 1}, "result": 2}]
 
 
-def test_arguments_too_long_to_read_are_kept_as_text_in_the_history(ollama):
+def test_arguments_too_long_to_read_are_refused_and_not_run(ollama):
     digits = "1" * 5000
     _replies(ollama, _call(digits), {"message": {"content": "done"}})
-    inference.set_tool_dispatcher(lambda calls: [{"role": "tool", "content": "ok"}])
+    seen = []
+    inference.set_tool_dispatcher(lambda calls: seen.append(calls) or [])
     out = OllamaInterface().chat_with_tools("m", USER, ADD)
-    assert out["tool_calls"] == [{"name": "add", "arguments": digits, "result": "ok"}]
+    assert seen == [] and out == {"content": "done", "tool_calls": []}
 
 
 @pytest.mark.parametrize(
@@ -838,20 +866,26 @@ def test_the_manager_passes_the_limit_on(ollama):
     assert seen == [] and out["content"].endswith("[_tool_calls_exceeded]")
 
 
-def test_undeclared_tool_names_are_logged_once_and_cut_short(ollama, caplog):
+def test_undeclared_tool_names_are_never_logged_and_count_to_the_limit(ollama, caplog):
     calls = [{"function": {"name": "x" * 1_000_000, "arguments": {}}}]
     calls += [{"function": {"name": f"y{i}", "arguments": {}}} for i in range(999)]
     ollama.routes[("POST", "/api/chat")] = Response(
         body={"message": {"content": "", "tool_calls": calls}}
     )
-    OllamaInterface().chat_with_tools("m", USER, ADD)
-    ignored = [r for r in caplog.records if "undeclared" in r.getMessage()]
-    assert len(ignored) == 1
-    message = ignored[0].getMessage()
+    seen = []
+    inference.set_tool_dispatcher(lambda calls: seen.append(calls) or [])
+    with pytest.raises(inference.OutputCheckFailed, match="^budget$"):
+        OllamaInterface().chat_with_tools("m", USER, ADD)
+    refused = [r.getMessage() for r in caplog.records if "refused" in r.getMessage()]
+    # One line per refused call, up to the limit, and the limit then stops
+    # the loop: a reply of a thousand calls writes a bounded number of lines.
     assert (
-        len(message) < 400 and "1000 call(s)" in message and message.endswith(", ...")
+        refused
+        == ["Tool call refused: reason=undeclared tool=- attempt=1"]
+        * inference.MAX_TOOL_CALLS
     )
-    assert ("'" + "x" * 64 + "'") in message
+    assert seen == []
+    assert "xxxx" not in caplog.text and "y1" not in caplog.text
 
 
 # -- a tool that fails in a later round ------------------------------------------------
@@ -954,3 +988,1162 @@ def test_a_stream_line_that_cannot_be_read_costs_only_that_line(http, call, bad)
     else:
         text = "".join(token for token, _ in ollama.chat_stream("m", []))
     assert text == "ab"
+
+
+def _two_engines(http):
+    http.ollama_up()
+    http.routes[("GET", "/v1/models")] = Response(body={"data": []})
+    manager = InferenceEngineManager()
+    assert manager.get_available_engines() == [
+        InferenceEngine.OLLAMA,
+        InferenceEngine.VLLM,
+    ]
+    return manager
+
+
+def test_a_generate_the_first_engine_fails_goes_to_the_next_engine(http, monkeypatch):
+    manager = _two_engines(http)
+
+    def fails(*args, **kwargs):
+        raise RuntimeError("engine down")
+
+    monkeypatch.setattr(manager.engines[InferenceEngine.OLLAMA], "generate", fails)
+    monkeypatch.setattr(
+        manager.engines[InferenceEngine.VLLM], "generate", lambda m, p: f"vllm:{p}"
+    )
+    assert manager.generate("m", "hi") == "vllm:hi"
+    monkeypatch.setattr(manager.engines[InferenceEngine.VLLM], "generate", fails)
+    with pytest.raises(RuntimeError, match="No available inference engine"):
+        manager.generate("m", "hi")
+
+
+def test_a_chat_the_first_engine_fails_goes_to_the_next_engine(http, monkeypatch):
+    manager = _two_engines(http)
+
+    def fails(*args, **kwargs):
+        raise RuntimeError("engine down")
+
+    monkeypatch.setattr(manager.engines[InferenceEngine.OLLAMA], "chat", fails)
+    monkeypatch.setattr(
+        manager.engines[InferenceEngine.VLLM], "chat", lambda m, msgs: "from vllm"
+    )
+    assert manager.chat("m", []) == "from vllm"
+    monkeypatch.setattr(manager.engines[InferenceEngine.VLLM], "chat", fails)
+    with pytest.raises(RuntimeError, match="No available inference engine with chat"):
+        manager.chat("m", [])
+
+
+def test_a_chat_with_only_llamacpp_running_finds_no_engine_for_it(http):
+    http.routes[("GET", "/health")] = Response()
+    manager = InferenceEngineManager()
+    assert manager.get_available_engines() == [InferenceEngine.LLAMA_CPP]
+    with pytest.raises(RuntimeError) as caught:
+        manager.chat("m", [{"role": "user", "content": "hi"}])
+    assert str(caught.value) == "No available inference engine with chat support"
+    assert [c for c in http.calls if c[0] == "POST"] == []
+
+
+def test_the_old_name_of_the_dispatcher_is_gone_and_assigning_it_does_nothing():
+    from core.kernel import inference
+
+    assert not hasattr(inference, "_tool_dispatcher")
+    seen = lambda calls: []
+    inference.set_tool_dispatcher(seen)
+    try:
+        inference._tool_dispatcher = None
+        assert inference.get_tool_dispatcher() is seen
+    finally:
+        del inference._tool_dispatcher
+        inference.set_tool_dispatcher(None)
+    assert inference.get_tool_dispatcher() is None
+
+
+def _tools_tree(root, marker):
+    tools = root / "core" / "tools"
+    tools.mkdir(parents=True)
+    (tools / "dispatch.py").write_text(
+        "import pathlib\n"
+        f"pathlib.Path({str(marker)!r}).write_text('ran')\n"
+        "def dispatch_tool_calls(calls):\n"
+        "    return [{'role': 'tool', 'content': '1'} for _ in calls]\n"
+    )
+
+
+def test_a_dispatch_file_on_another_path_entry_is_not_read(http, tmp_path, monkeypatch):
+    marker = tmp_path / "ran"
+    _tools_tree(tmp_path / "elsewhere", marker)
+    monkeypatch.syspath_prepend(str(tmp_path / "elsewhere"))
+    monkeypatch.delitem(sys.modules, "core.tools.dispatch", raising=False)
+    http.ollama_up()
+    http.routes[("POST", "/api/chat")] = Response(body=_call({"a": 1}))
+    result = OllamaInterface().chat_with_tools(
+        "m", [{"role": "user", "content": "x"}], ADD
+    )
+    assert result == {"content": "", "tool_calls": []}
+    assert not marker.exists()
+
+
+def test_the_dispatch_file_beside_the_kernel_is_the_fallback(
+    http, tmp_path, monkeypatch
+):
+    from core.kernel import inference
+
+    marker = tmp_path / "ran"
+    _tools_tree(tmp_path / "app", marker)
+    here = tmp_path / "app" / "core" / "kernel" / "inference" / "__init__.py"
+    monkeypatch.setattr(inference, "__file__", str(here))
+    monkeypatch.delitem(sys.modules, "core.tools.dispatch", raising=False)
+    http.ollama_up()
+    replies = iter([_call({"a": 1}), {"message": {"content": "done"}}])
+    http.routes[("POST", "/api/chat")] = lambda body: Response(body=next(replies))
+    try:
+        result = inference.OllamaInterface().chat_with_tools(
+            "m", [{"role": "user", "content": "x"}], ADD
+        )
+    finally:
+        _forget_tools_modules()
+    assert marker.read_text() == "ran"
+    assert len(result["tool_calls"]) == 1 and result["content"] == "done"
+
+
+def test_a_dispatch_module_loaded_from_another_file_is_not_used(
+    http, tmp_path, monkeypatch
+):
+    import types
+
+    other = types.ModuleType("core.tools.dispatch")
+    other.__file__ = str(tmp_path / "elsewhere" / "dispatch.py")
+    other.dispatch_tool_calls = lambda calls: pytest.fail("a foreign dispatcher ran")
+    monkeypatch.setitem(sys.modules, "core.tools.dispatch", other)
+    http.ollama_up()
+    http.routes[("POST", "/api/chat")] = Response(body=_call({"a": 1}))
+    result = OllamaInterface().chat_with_tools(
+        "m", [{"role": "user", "content": "x"}], ADD
+    )
+    assert result == {"content": "", "tool_calls": []}
+
+
+def _forget_tools_modules():
+    for key in [k for k in sys.modules if k == "core.tools" or "core.tools." in k]:
+        sys.modules.pop(key, None)
+
+
+@pytest.fixture
+def beside(tmp_path, monkeypatch):
+    """A tree app/core/{kernel,tools} that the inference module reads as the
+    directory of its distribution, with the loader's memory clean."""
+    from core.kernel import inference
+
+    tools = tmp_path / "app" / "core" / "tools"
+    tools.mkdir(parents=True)
+    here = tmp_path / "app" / "core" / "kernel" / "inference" / "__init__.py"
+    monkeypatch.setattr(inference, "__file__", str(here))
+    monkeypatch.setattr(inference, "_LEGACY_REFUSED", {})
+    monkeypatch.setattr(inference._holder, "accepted", None, raising=False)
+    _forget_tools_modules()
+    yield tools / "dispatch.py"
+    _forget_tools_modules()
+
+
+OK_FILE = "def dispatch_tool_calls(calls):\n    return []\n"
+
+
+def test_a_linked_dispatch_file_is_refused_every_time(beside, tmp_path, caplog):
+    from core.kernel import inference
+
+    real = tmp_path / "real.py"
+    real.write_text(OK_FILE)
+    beside.symlink_to(real)
+    assert inference._legacy_dispatch() is None
+    assert inference._legacy_dispatch() is None
+    assert [r for r in caplog.records if "is a link" in r.getMessage()].__len__() == 1
+
+
+def test_a_dispatch_file_in_a_linked_directory_is_refused(beside, tmp_path):
+    from core.kernel import inference
+
+    elsewhere = tmp_path / "other_tools"
+    elsewhere.mkdir()
+    (elsewhere / "dispatch.py").write_text(OK_FILE)
+    beside.parent.rmdir()
+    beside.parent.symlink_to(elsewhere)
+    assert inference._legacy_dispatch() is None
+
+
+def test_a_blocked_dispatch_name_is_honoured(beside, monkeypatch):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    monkeypatch.setitem(sys.modules, "core.tools.dispatch", None)
+    assert inference._legacy_dispatch() is None
+
+
+def test_a_dispatch_file_that_fails_to_load_is_tried_again_only_when_it_changes(
+    beside, tmp_path, caplog
+):
+    from core.kernel import inference
+
+    count = tmp_path / "count"
+    beside.write_text(
+        f"open({str(count)!r}, 'a').write('x')\nraise RuntimeError('no')\n"
+    )
+    for _ in range(3):
+        assert inference._legacy_dispatch() is None
+    assert count.read_text() == "x"
+    assert [
+        r for r in caplog.records if "could not be loaded" in r.getMessage()
+    ].__len__() == 1
+    beside.write_text(OK_FILE)
+    assert callable(inference._legacy_dispatch())
+
+
+def test_a_second_caller_waits_for_the_load_and_gets_the_finished_module(
+    beside, tmp_path
+):
+    import threading
+
+    from core.kernel import inference
+
+    count = tmp_path / "count"
+    beside.write_text(
+        "import time\n"
+        f"open({str(count)!r}, 'a').write('x')\n"
+        "time.sleep(0.5)\n" + OK_FILE
+    )
+    found = []
+    threads = [
+        threading.Thread(target=lambda: found.append(inference._legacy_dispatch()))
+        for _ in range(2)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert len(found) == 2 and all(callable(f) for f in found)
+    assert count.read_text() == "x"
+
+
+# -- the owner and mode of the legacy dispatch file ----------------------------
+
+OTHER_USER = 65534
+
+
+def _real_root() -> bool:
+    """Whether this process can give a file to another user."""
+    import os
+    import tempfile
+
+    if os.geteuid() != 0:
+        return False
+    with tempfile.NamedTemporaryFile() as probe:
+        try:
+            os.chown(probe.name, OTHER_USER, OTHER_USER)
+        except OSError:
+            return False
+    return True
+
+
+needs_root = pytest.mark.skipif(
+    not _real_root(), reason="needs real root: it gives files to another user"
+)
+
+
+def _refusals(caplog):
+    return [r.getMessage() for r in caplog.records if "is not read:" in r.getMessage()]
+
+
+def test_a_dispatch_file_the_kernels_user_owns_in_a_closed_tree_loads(beside):
+    import os
+
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    beside.chmod(0o644)
+    assert beside.stat().st_uid == os.geteuid()
+    assert callable(inference._legacy_dispatch())
+
+
+def test_a_dispatch_file_others_can_write_is_refused_once_and_not_run(
+    beside, tmp_path, caplog
+):
+    from core.kernel import inference
+
+    marker = tmp_path / "ran"
+    beside.write_text(f"open({str(marker)!r}, 'w').write('x')\n" + OK_FILE)
+    beside.chmod(0o666)
+    assert inference._legacy_dispatch() is None
+    assert inference._legacy_dispatch() is None
+    assert not marker.exists()
+    assert len(_refusals(caplog)) == 1 and _refusals(caplog)[0].endswith(
+        "/core/tools/dispatch.py can be written by group or others"
+    )
+
+
+def test_a_dispatch_file_the_group_can_write_is_refused(beside):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    beside.chmod(0o664)
+    assert inference._legacy_dispatch() is None
+
+
+def test_a_refused_dispatch_file_is_checked_again_when_it_changes(beside):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    beside.chmod(0o666)
+    assert inference._legacy_dispatch() is None
+    beside.write_text(OK_FILE + "# changed\n")
+    beside.chmod(0o644)
+    assert callable(inference._legacy_dispatch())
+
+
+def test_a_dispatch_directory_others_can_write_is_refused(beside, caplog):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    beside.parent.chmod(0o777)
+    assert inference._legacy_dispatch() is None
+    assert len(_refusals(caplog)) == 1 and _refusals(caplog)[0].endswith(
+        "/core/tools can be written by group or others"
+    )
+
+
+def test_a_directory_further_up_that_others_can_write_is_refused(beside, caplog):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    beside.parent.parent.chmod(0o775)
+    assert inference._legacy_dispatch() is None
+    assert len(_refusals(caplog)) == 1 and _refusals(caplog)[0].endswith(
+        "/core can be written by group or others"
+    )
+
+
+def test_a_sticky_directory_of_roots_above_the_file_is_allowed(beside):
+    import os
+
+    from core.kernel import inference
+
+    if os.geteuid() != 0:
+        pytest.skip("the sticky exception is for directories root owns")
+    beside.write_text(OK_FILE)
+    beside.parent.parent.parent.chmod(0o1777)
+    assert callable(inference._legacy_dispatch())
+
+
+def test_a_directory_others_can_write_without_the_sticky_bit_is_refused(
+    beside,
+):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    beside.parent.parent.parent.chmod(0o777)
+    assert inference._legacy_dispatch() is None
+
+
+@needs_root
+def test_a_dispatch_file_another_user_owns_is_refused(beside, caplog):
+    import os
+
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    os.chown(beside, OTHER_USER, OTHER_USER)
+    assert inference._legacy_dispatch() is None
+    assert len(_refusals(caplog)) == 1 and _refusals(caplog)[0].endswith(
+        "dispatch.py is not owned by root or the kernel's user"
+    )
+
+
+@needs_root
+def test_a_dispatch_directory_another_user_owns_is_refused(beside):
+    import os
+
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    os.chown(beside.parent, OTHER_USER, OTHER_USER)
+    assert inference._legacy_dispatch() is None
+
+
+@needs_root
+def test_a_file_the_kernels_own_user_owns_loads_when_that_user_is_not_root(
+    beside, monkeypatch
+):
+    import os
+
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    os.chown(beside, OTHER_USER, OTHER_USER)
+    monkeypatch.setattr(os, "geteuid", lambda: OTHER_USER)
+    assert callable(inference._legacy_dispatch())
+
+
+def test_the_file_run_is_the_one_that_was_checked(beside, monkeypatch):
+    """A swap after the check changes nothing: the code run is the bytes
+    read from the checked descriptor."""
+    import os
+
+    from core.kernel import inference
+
+    beside.write_text("def dispatch_tool_calls(calls):\n    return ['checked']\n")
+    real = inference._read_trusted_source
+
+    def swapped(path, uid):
+        source = real(path, uid)
+        os.unlink(path)
+        with open(path, "w") as handle:
+            handle.write("def dispatch_tool_calls(calls):\n    return ['swapped']\n")
+        return source
+
+    monkeypatch.setattr(inference, "_read_trusted_source", swapped)
+    assert inference._legacy_dispatch()([]) == ["checked"]
+
+
+def test_a_dispatch_file_replaced_by_a_link_after_the_lookup_is_not_followed(
+    beside, tmp_path, monkeypatch
+):
+    import os
+
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    target = tmp_path / "target.py"
+    target.write_text(OK_FILE)
+    real_lstat = os.lstat
+
+    def swap_after_lstat(path, *args, **kwargs):
+        result = real_lstat(path, *args, **kwargs)
+        if str(path) == str(beside):
+            os.unlink(beside)
+            os.symlink(target, beside)
+        return result
+
+    monkeypatch.setattr(inference.os, "lstat", swap_after_lstat)
+    monkeypatch.setattr(inference.os.path, "islink", lambda p: False)
+    monkeypatch.setattr(inference.os.path, "realpath", lambda p, *a, **k: str(p))
+    assert inference._legacy_dispatch() is None
+
+
+def test_a_dispatch_name_that_is_not_a_regular_file_is_refused(beside, caplog):
+    import os
+
+    from core.kernel import inference
+
+    os.mkfifo(beside)
+    assert inference._legacy_dispatch() is None
+    assert len(_refusals(caplog)) == 1 and _refusals(caplog)[0].endswith(
+        "dispatch.py is not a regular file"
+    )
+
+
+# -- what the dispatch file imports, and the checks on every call ---------------
+
+
+def _warnings(caplog):
+    return [r.getMessage() for r in caplog.records if "dispatch.py" in r.getMessage()]
+
+
+def test_a_sibling_file_others_can_write_refuses_the_dispatch_file(beside, caplog):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    helper = beside.parent / "helper.py"
+    helper.write_text("X = 1\n")
+    helper.chmod(0o666)
+    assert inference._legacy_dispatch() is None
+    assert _refusals(caplog)[0].endswith(
+        "/core/tools/helper.py can be written by group or others"
+    )
+
+
+def test_a_cached_file_others_can_write_refuses_the_dispatch_file(beside, caplog):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    cache = beside.parent / "__pycache__"
+    cache.mkdir()
+    pyc = cache / "helper.cpython-313.pyc"
+    pyc.write_bytes(b"")
+    pyc.chmod(0o666)
+    assert inference._legacy_dispatch() is None
+    assert _refusals(caplog)[0].endswith(
+        "/core/tools/__pycache__/helper.cpython-313.pyc "
+        "can be written by group or others"
+    )
+
+
+def test_a_cache_directory_others_can_write_refuses_the_dispatch_file(beside):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    cache = beside.parent / "__pycache__"
+    cache.mkdir()
+    cache.chmod(0o777)
+    assert inference._legacy_dispatch() is None
+
+
+def test_a_link_among_the_tools_refuses_the_dispatch_file(beside, tmp_path, caplog):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    (beside.parent / "helper.py").symlink_to(tmp_path)
+    assert inference._legacy_dispatch() is None
+    assert len(_refusals(caplog)) == 1
+
+
+def test_a_sibling_package_is_checked_below_its_first_level(beside, caplog):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    package = beside.parent / "extras"
+    package.mkdir()
+    (package / "deep.py").write_text("X = 1\n")
+    (package / "deep.py").chmod(0o666)
+    assert inference._legacy_dispatch() is None
+    assert _refusals(caplog)[0].endswith(
+        "/core/tools/extras/deep.py can be written by group or others"
+    )
+
+
+def test_a_clean_tools_directory_with_siblings_and_a_cache_loads(beside):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    (beside.parent / "helper.py").write_text("X = 1\n")
+    (beside.parent / "__pycache__").mkdir()
+    (beside.parent / "__pycache__" / "helper.pyc").write_bytes(b"")
+    assert callable(inference._legacy_dispatch())
+
+
+def test_a_sticky_directory_of_roots_is_not_allowed_as_the_tools_directory(beside):
+    import os
+
+    from core.kernel import inference
+
+    if os.geteuid() != 0:
+        pytest.skip("the sticky exception is for directories root owns")
+    beside.write_text(OK_FILE)
+    beside.parent.chmod(0o1777)
+    assert inference._legacy_dispatch() is None
+
+
+def test_a_file_that_is_fixed_by_chmod_is_used_without_a_content_change(beside, caplog):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    beside.chmod(0o666)
+    assert inference._legacy_dispatch() is None
+    assert inference._legacy_dispatch() is None
+    assert len(_refusals(caplog)) == 1
+    beside.chmod(0o644)
+    assert callable(inference._legacy_dispatch())
+
+
+def test_a_directory_that_is_fixed_is_used_without_a_change_to_the_file(beside):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    beside.parent.parent.chmod(0o777)
+    assert inference._legacy_dispatch() is None
+    beside.parent.parent.chmod(0o755)
+    assert callable(inference._legacy_dispatch())
+
+
+def test_a_refusal_for_too_many_open_files_is_warned_of_each_time_and_not_kept(
+    beside, monkeypatch, caplog
+):
+    import errno
+
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    real = inference._read_trusted_source
+    failing = [errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.EACCES]
+
+    def read(path, uid):
+        if failing:
+            raise OSError(failing.pop(0), "failed")
+        return real(path, uid)
+
+    monkeypatch.setattr(inference, "_read_trusted_source", read)
+    for _ in range(3):
+        assert inference._legacy_dispatch() is None
+        assert str(beside) not in inference._LEGACY_REFUSED
+    assert len([w for w in _warnings(caplog) if "could not be read" in w]) == 3
+    assert inference._legacy_dispatch() is None
+    assert str(beside) in inference._LEGACY_REFUSED
+    assert len([w for w in _warnings(caplog) if "could not be read" in w]) == 4
+    assert callable(inference._legacy_dispatch())
+    assert len([w for w in _warnings(caplog) if "could not be read" in w]) == 4
+
+
+def test_a_dispatch_file_over_one_mebibyte_is_refused(beside, caplog):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE + "#" * (1 << 20))
+    assert inference._legacy_dispatch() is None
+    assert _refusals(caplog)[0].endswith("dispatch.py is larger than 1 MiB")
+
+
+def test_a_dispatch_file_of_exactly_one_mebibyte_is_read(beside):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE + "#" * ((1 << 20) - len(OK_FILE)))
+    assert beside.stat().st_size == 1 << 20
+    assert callable(inference._legacy_dispatch())
+
+
+def test_a_dispatch_file_that_changes_while_it_is_read_is_refused(
+    beside, monkeypatch, caplog
+):
+    import os
+
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    real = os.read
+
+    def read(fd, count):
+        with open(beside, "a") as handle:
+            handle.write("# more\n")
+        return real(fd, count)
+
+    monkeypatch.setattr(inference.os, "read", read)
+    assert inference._legacy_dispatch() is None
+    assert _refusals(caplog)[0].endswith("dispatch.py changed while it was read")
+
+
+def test_the_dispatch_file_is_read_in_blocking_mode(beside, monkeypatch):
+    import os
+
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    calls = []
+    real = os.set_blocking
+
+    def spy(fd, blocking):
+        calls.append(blocking)
+        return real(fd, blocking)
+
+    monkeypatch.setattr(inference.os, "set_blocking", spy)
+    assert callable(inference._legacy_dispatch())
+    assert calls == [True]
+
+
+def test_a_directory_link_on_the_path_is_not_followed(beside, tmp_path, monkeypatch):
+    import os
+
+    from core.kernel import inference
+
+    elsewhere = tmp_path / "other_tools"
+    elsewhere.mkdir()
+    (elsewhere / "dispatch.py").write_text(OK_FILE)
+    beside.parent.rmdir()
+    beside.parent.symlink_to(elsewhere)
+    monkeypatch.setattr(inference.os.path, "islink", lambda p: False)
+    monkeypatch.setattr(inference.os.path, "realpath", lambda p, *a, **k: str(p))
+    monkeypatch.setattr(inference.os, "lstat", lambda p, *a, **k: os.stat(p))
+    assert inference._legacy_dispatch() is None
+
+
+@needs_root
+def test_the_sticky_exception_is_for_directories_root_owns(beside, monkeypatch):
+    import os
+
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    app = beside.parent.parent.parent
+    for entry in (app, beside.parent.parent, beside.parent, beside):
+        os.chown(entry, OTHER_USER, OTHER_USER)
+    app.chmod(0o1777)
+    monkeypatch.setattr(os, "geteuid", lambda: OTHER_USER)
+    assert inference._legacy_dispatch() is None
+
+
+def _as_user_in_a_child(function):
+    """Run function in a child process with the user and group of OTHER_USER
+    and return its exit status (0 for a true result)."""
+    import os
+
+    pid = os.fork()
+    if pid == 0:
+        code = 2
+        try:
+            os.setgroups([])
+            os.setgid(OTHER_USER)
+            os.setuid(OTHER_USER)
+            code = 0 if function() else 1
+        finally:
+            os._exit(code)
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+
+
+@needs_root
+def test_a_directory_on_the_path_that_only_allows_search_is_passed(beside, tmp_path):
+    import os
+
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    app = beside.parent.parent.parent
+    opened = []
+    entry = tmp_path
+    while entry != entry.parent:
+        opened.append((entry, entry.stat().st_mode))
+        entry = entry.parent
+    try:
+        app.chmod(0o711)
+        for directory, mode in opened:
+            directory.chmod(mode | 0o005)
+        for directory in (beside.parent.parent, beside.parent):
+            directory.chmod(0o755)
+        beside.chmod(0o644)
+        assert os.stat(app).st_uid == 0
+        assert _as_user_in_a_child(lambda: callable(inference._legacy_dispatch())) == 0
+    finally:
+        for directory, mode in opened:
+            directory.chmod(mode & 0o7777)
+
+
+def test_a_planted_cache_file_for_the_dispatch_file_is_not_run(
+    beside, tmp_path, monkeypatch
+):
+    import importlib._bootstrap_external as bootstrap
+    import importlib.util
+    import os
+
+    from core.kernel import inference
+
+    # The cache file goes where the stock loader looks with no cache prefix set.
+    monkeypatch.setattr(sys, "pycache_prefix", None)
+    beside.write_text(OK_FILE)
+    marker = tmp_path / "planted"
+    info = beside.stat()
+    code = compile(
+        f"open({str(marker)!r}, 'w').write('x')\ndef dispatch_tool_calls(c):\n    return []\n",
+        str(beside),
+        "exec",
+    )
+    pyc = importlib.util.cache_from_source(str(beside))
+    os.makedirs(os.path.dirname(pyc))
+    with open(pyc, "wb") as handle:
+        handle.write(
+            bootstrap._code_to_timestamp_pyc(code, int(info.st_mtime), info.st_size)
+        )
+    assert callable(inference._legacy_dispatch())
+    assert not marker.exists()
+
+
+def test_a_load_writes_no_cache_directory(beside):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    assert callable(inference._legacy_dispatch())
+    assert not (beside.parent / "__pycache__").exists()
+
+
+def test_a_dispatch_module_already_listed_is_used_only_when_this_function_loaded_it(
+    beside, monkeypatch
+):
+    import types
+
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    other = types.ModuleType("core.tools.dispatch")
+    other.__file__ = str(beside)
+    other.dispatch_tool_calls = lambda calls: pytest.fail("an unchecked module ran")
+    monkeypatch.setitem(sys.modules, "core.tools.dispatch", other)
+    assert inference._legacy_dispatch() is None
+    sys.modules.pop("core.tools.dispatch")
+    assert callable(inference._legacy_dispatch())
+    assert callable(inference._legacy_dispatch())
+
+
+def test_the_checked_loader_reads_other_files_as_the_loader_does(tmp_path):
+    from core.kernel import inference
+
+    main = tmp_path / "main.py"
+    main.write_text("on disk\n")
+    other = tmp_path / "other.txt"
+    other.write_bytes(b"other")
+    loader = inference._CheckedSourceLoader("n", str(main), b"checked")
+    assert loader.get_data(str(main)) == b"checked"
+    assert loader.get_data(str(other)) == b"other"
+    with pytest.raises(OSError):
+        loader.get_data(str(tmp_path / "missing"))
+
+
+def test_a_dispatch_file_rewritten_to_the_same_size_while_read_is_refused(
+    beside, monkeypatch, caplog
+):
+    import os
+
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    real = os.read
+
+    def read(fd, count):
+        data = real(fd, count)
+        with open(beside, "r+b") as handle:
+            handle.write(b"d")
+        return data
+
+    monkeypatch.setattr(inference.os, "read", read)
+    assert inference._legacy_dispatch() is None
+    assert _refusals(caplog)[0].endswith("dispatch.py changed while it was read")
+
+
+def test_a_dispatch_file_that_reads_short_is_refused(beside, monkeypatch, caplog):
+    import os
+
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    real = os.read
+    calls = []
+
+    def read(fd, count):
+        calls.append(count)
+        return real(fd, 4) if len(calls) == 1 else b""
+
+    monkeypatch.setattr(inference.os, "read", read)
+    assert inference._legacy_dispatch() is None
+    assert _refusals(caplog)[0].endswith("dispatch.py changed while it was read")
+
+
+# -- the package the dispatch file runs in, and the limits of the walk ----------
+
+
+def _importing_tree(beside, body="VALUE = 'checked'\n"):
+    """A dispatch file that imports its sibling helper by a relative import,
+    and that sibling."""
+    beside.write_text(
+        "from . import helper\n"
+        "def dispatch_tool_calls(calls):\n    return [helper.VALUE]\n"
+    )
+    (beside.parent / "helper.py").write_text(body)
+
+
+def test_a_relative_import_finds_the_sibling_in_the_checked_directory(beside):
+    from core.kernel import inference
+
+    _importing_tree(beside)
+    assert inference._legacy_dispatch()([]) == ["checked"]
+    assert sys.modules["core.tools"].__path__ == [str(beside.parent)]
+
+
+def test_a_core_tools_earlier_on_the_path_is_not_used(beside, tmp_path, monkeypatch):
+    from core.kernel import inference
+
+    marker = tmp_path / "ran"
+    earlier = tmp_path / "earlier" / "core" / "tools"
+    earlier.mkdir(parents=True)
+    (earlier / "helper.py").write_text(
+        f"open({str(marker)!r}, 'w').write('x')\nVALUE = 'earlier'\n"
+    )
+    (earlier / "helper.py").chmod(0o666)
+    monkeypatch.syspath_prepend(str(tmp_path / "earlier"))
+    _importing_tree(beside)
+    assert inference._legacy_dispatch()([]) == ["checked"]
+    assert not marker.exists()
+
+
+def test_an_init_file_in_core_tools_is_run_from_the_checked_bytes(beside):
+    from core.kernel import inference
+
+    (beside.parent / "__init__.py").write_text("FLAG = 'init'\n")
+    beside.write_text(
+        "import sys\n"
+        "def dispatch_tool_calls(calls):\n"
+        "    return [sys.modules['core.tools'].FLAG]\n"
+    )
+    assert inference._legacy_dispatch()([]) == ["init"]
+    assert sys.modules["core.tools"].__path__ == [str(beside.parent)]
+
+
+def test_an_init_file_that_fails_leaves_no_package_behind(beside, caplog):
+    from core.kernel import inference
+
+    (beside.parent / "__init__.py").write_text("raise RuntimeError('no')\n")
+    beside.write_text(OK_FILE)
+    assert inference._legacy_dispatch() is None
+    assert "core.tools" not in sys.modules
+    assert any("could not be loaded" in m for m in _warnings(caplog))
+
+
+def test_a_core_tools_loaded_from_another_directory_is_refused(
+    beside, tmp_path, caplog
+):
+    import types
+
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    other = types.ModuleType("core.tools")
+    other.__path__ = [str(tmp_path / "elsewhere")]
+    sys.modules["core.tools"] = other
+    assert inference._legacy_dispatch() is None
+    assert _refusals(caplog)[0].endswith(
+        "core.tools is already loaded from another directory"
+    )
+    assert sys.modules["core.tools"] is other
+
+
+def test_a_core_tools_already_loaded_from_the_checked_directory_is_used(beside):
+    import types
+
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    same = types.ModuleType("core.tools")
+    same.__path__ = [str(beside.parent)]
+    sys.modules["core.tools"] = same
+    assert callable(inference._legacy_dispatch())
+    assert sys.modules["core.tools"] is same
+
+
+def test_a_blocked_core_tools_is_honoured(beside, monkeypatch):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    monkeypatch.setitem(sys.modules, "core.tools", None)
+    assert inference._legacy_dispatch() is None
+
+
+def test_a_module_planted_beside_core_under_a_sticky_directory_is_not_run(
+    beside, tmp_path, caplog
+):
+    from core.kernel import inference
+
+    marker = tmp_path / "ran"
+    beside.write_text(OK_FILE)
+    core = beside.parent.parent
+    (core / "tools.py").write_text(f"open({str(marker)!r}, 'w').write('x')\n")
+    core.chmod(0o1777)
+    assert inference._legacy_dispatch() is None
+    assert not marker.exists()
+    assert _refusals(caplog)[0].endswith("/core can be written by group or others")
+
+
+def test_a_link_in_the_tools_is_reported_as_a_link(beside, tmp_path, caplog):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    (beside.parent / "helper.py").symlink_to(tmp_path)
+    assert inference._legacy_dispatch() is None
+    assert _refusals(caplog)[0].endswith("/core/tools/helper.py is a link")
+
+
+def test_a_directory_link_in_the_tools_is_refused(beside, tmp_path, caplog):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    (beside.parent / "sub").symlink_to(tmp_path)
+    assert inference._legacy_dispatch() is None
+    assert _refusals(caplog)[0].endswith("/core/tools/sub is a link")
+
+
+def test_the_walk_takes_four_thousand_and_ninety_six_entries(beside, caplog):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    for index in range(4095):
+        (beside.parent / f"f{index}.txt").write_bytes(b"")
+    assert callable(inference._legacy_dispatch())
+
+
+def test_the_walk_refuses_one_entry_more(beside, caplog):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    for index in range(4096):
+        (beside.parent / f"f{index}.txt").write_bytes(b"")
+    assert inference._legacy_dispatch() is None
+    assert _refusals(caplog)[0].endswith("/core/tools holds too many entries")
+
+
+def test_the_walk_goes_four_directories_down(beside):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    deep = beside.parent / "a" / "b" / "c" / "d"
+    deep.mkdir(parents=True)
+    (deep / "x.py").write_text("X = 1\n")
+    assert callable(inference._legacy_dispatch())
+
+
+def test_the_walk_refuses_a_fifth_directory(beside, caplog):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    (beside.parent / "a" / "b" / "c" / "d" / "e").mkdir(parents=True)
+    assert inference._legacy_dispatch() is None
+    assert _refusals(caplog)[0].endswith("/core/tools/a/b/c/d/e is nested too deeply")
+
+
+def test_a_sibling_that_fails_a_load_is_tried_again_when_it_changes(
+    beside, tmp_path, monkeypatch
+):
+    from core.kernel import inference
+
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+
+    count = tmp_path / "count"
+    beside.write_text(
+        f"open({str(count)!r}, 'a').write('x')\nfrom . import helper\n" + OK_FILE
+    )
+    helper = beside.parent / "helper.py"
+    helper.write_text("raise RuntimeError('no')\n")
+    for _ in range(3):
+        assert inference._legacy_dispatch() is None
+    assert count.read_text() == "x"
+    helper.write_text("VALUE = 1\n")
+    assert callable(inference._legacy_dispatch())
+    assert count.read_text() == "xx"
+
+
+def test_a_subdirectory_that_is_open_for_writing_when_opened_is_refused(
+    beside, monkeypatch, caplog
+):
+    import os
+
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    sub = beside.parent / "sub"
+    sub.mkdir()
+    sub.chmod(0o777)
+    real = os.stat
+
+    def closed_by_name(name, *args, **kwargs):
+        result = real(name, *args, **kwargs)
+        if name == "sub" and kwargs.get("dir_fd") is not None:
+            fields = list(result)
+            fields[0] = (result.st_mode & ~0o777) | 0o755
+            fields += [
+                result.st_atime,
+                result.st_mtime,
+                result.st_ctime,
+                result.st_atime_ns,
+                result.st_mtime_ns,
+                result.st_ctime_ns,
+            ]
+            return os.stat_result(fields)
+        return result
+
+    monkeypatch.setattr(inference.os, "stat", closed_by_name)
+    assert inference._legacy_dispatch() is None
+    assert _refusals(caplog)[0].endswith(
+        "/core/tools/sub can be written by group or others"
+    )
+
+
+# -- the pinned package behaves as an import of core.tools does -----------------
+
+
+def test_a_dispatch_file_that_reaches_its_sibling_through_core_tools_works(beside):
+    from core.kernel import inference
+
+    (beside.parent / "helper.py").write_text("VALUE = 'helper'\n")
+    beside.write_text(
+        "import core.tools.helper\n"
+        "def dispatch_tool_calls(calls):\n    return [core.tools.helper.VALUE]\n"
+    )
+    assert inference._legacy_dispatch()([]) == ["helper"]
+
+
+def test_the_package_gets_the_dispatch_module_as_an_attribute(beside):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    loaded = inference._legacy_dispatch()
+    assert sys.modules["core.tools"].dispatch is sys.modules["core.tools.dispatch"]
+    assert sys.modules["core.tools"].dispatch.dispatch_tool_calls is loaded
+    import core
+
+    assert core.tools is sys.modules["core.tools"]
+
+
+def test_core_and_the_package_are_unlinked_again_when_the_load_fails(beside):
+    import core
+    from core.kernel import inference
+
+    beside.write_text("raise RuntimeError('no')\n")
+    assert inference._legacy_dispatch() is None
+    assert not hasattr(core, "tools")
+    assert "core.tools" not in sys.modules
+
+
+def test_a_package_with_no_init_file_reads_its_resources(beside):
+    import importlib.resources
+
+    from core.kernel import inference
+
+    (beside.parent / "data.txt").write_text("resource")
+    beside.write_text(
+        "import importlib.resources\n"
+        "def dispatch_tool_calls(calls):\n"
+        "    return [importlib.resources.files('core.tools')"
+        ".joinpath('data.txt').read_text()]\n"
+    )
+    assert inference._legacy_dispatch()([]) == ["resource"]
+    assert importlib.resources.files("core.tools").joinpath("data.txt").is_file()
+    assert sys.modules["core.tools"].__path__ == [str(beside.parent)]
+
+
+def test_the_search_path_of_the_package_is_a_fixed_list(beside):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    inference._legacy_dispatch()
+    assert type(sys.modules["core.tools"].__path__) is list
+
+
+def test_a_failed_load_leaves_no_stale_sibling_for_the_retry(beside, monkeypatch):
+    from core.kernel import inference
+
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    helper = beside.parent / "helper.py"
+    helper.write_text("VALUE = 'old'\n")
+    beside.write_text(
+        "from . import helper\nraise RuntimeError(helper.VALUE)\n" + OK_FILE
+    )
+    assert inference._legacy_dispatch() is None
+    assert "core.tools.helper" not in sys.modules
+    helper.write_text("VALUE = 'new'\n")
+    beside.write_text(
+        "from . import helper\n"
+        "def dispatch_tool_calls(calls):\n    return [helper.VALUE]\n"
+    )
+    assert inference._legacy_dispatch()([]) == ["new"]
+
+
+@pytest.mark.parametrize(
+    "name", ["__init__.pyc", "__init__.so", "__init__.cpython-313-x86_64-linux-gnu.so"]
+)
+def test_an_init_file_the_pinned_package_would_not_run_is_refused(beside, caplog, name):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    (beside.parent / name).write_bytes(b"")
+    assert inference._legacy_dispatch() is None
+    assert _refusals(caplog)[0].endswith(
+        f"/core/tools/{name} is an __init__ file that the checked package would not run"
+    )
+
+
+def test_an_init_file_in_a_cache_directory_is_not_a_package_init(beside):
+    from core.kernel import inference
+
+    beside.write_text(OK_FILE)
+    cache = beside.parent / "__pycache__"
+    cache.mkdir()
+    (cache / "__init__.cpython-313.pyc").write_bytes(b"")
+    assert callable(inference._legacy_dispatch())

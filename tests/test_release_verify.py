@@ -292,7 +292,7 @@ def test_a_release_that_is_not_a_directory_is_refused(tmp_path):
 def test_without_ssh_keygen_it_says_what_to_install(tmp_path, monkeypatch):
     key, pub = _key(tmp_path)
     out = _release(tmp_path, key)
-    monkeypatch.setattr(release.shutil, "which", lambda name: None)
+    monkeypatch.setattr(release.shutil, "which", lambda name, path: None)
     _refused(out, pub, "package: openssh-client")
 
 

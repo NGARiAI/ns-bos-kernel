@@ -52,7 +52,10 @@ def uses(source: str) -> set[str]:
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             base, attr = node.value.id, node.attr
             qualified.add(id(node.value))
-            if base in STDLIB or (base, attr) in {("os", "urandom")}:
+            if base in STDLIB or (base, attr) in {
+                ("os", "urandom"),
+                ("ssl", "RAND_bytes"),
+            }:
                 found.add(f"{base}.{attr}")
             elif base == "uuid" and attr.startswith("uuid"):
                 found.add(f"uuid.{attr}")
@@ -96,9 +99,7 @@ def differences(code: set[str], doc: set[str]) -> list[str]:
     if code - doc:
         problems.append(f"used in core/ but not in docs/FIPS.md: {sorted(code - doc)}")
     if doc - code:
-        problems.append(
-            f"in docs/FIPS.md but no longer used in core/: {sorted(doc - code)}"
-        )
+        problems.append(f"in docs/FIPS.md but not used in core/: {sorted(doc - code)}")
     return problems
 
 
@@ -109,7 +110,7 @@ def test_the_document_lists_every_primitive_the_code_uses():
 def test_a_new_use_and_a_stale_row_are_both_reported():
     assert differences({"a", "new"}, {"a", "gone"}) == [
         "used in core/ but not in docs/FIPS.md: ['new']",
-        "in docs/FIPS.md but no longer used in core/: ['gone']",
+        "in docs/FIPS.md but not used in core/: ['gone']",
     ]
 
 

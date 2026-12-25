@@ -25,6 +25,7 @@ from core.kernel.data_plane import (
     SovereignDataPlane,
     keys,
 )
+from core.kernel.data_plane import rng as _rng
 from core.kernel.data_plane.keys import (
     PROVIDER_ENV,
     KeyNotProvisionedError,
@@ -33,6 +34,10 @@ from core.kernel.data_plane.keys import (
     publish_new_file,
     validate_key,
 )
+
+# The audit entry of a start says whether FIPS mode was asked for; the suite
+# runs with it on as well as off.
+FIPS_MODE = _rng.requested(os.environ)
 
 V010 = Path(__file__).parent / "vectors" / "v0.1.0"
 V010_PLAINTEXT = {
@@ -583,7 +588,12 @@ def test_start_records_the_key_provider_first_in_the_audit_chain(tmp_path):
     assert plane.get_audit_log()[0] == entry
     assert entry["actor"] == "system"
     assert entry["resource"] == "file"
-    assert entry["details"] == {"hardware_bound": False, "ok": True, "air_gap": True}
+    assert entry["details"] == {
+        "hardware_bound": False,
+        "ok": True,
+        "air_gap": True,
+        "fips": FIPS_MODE,
+    }
     assert plane.verify_audit_integrity()
 
 
@@ -613,7 +623,12 @@ def test_facts_a_provider_adds_to_describe_stay_out_of_the_audit_log(tmp_path):
     chatty = Chatty()
     plane = SovereignDataPlane(data_dir=str(tmp_path), key_provider=chatty)
     (entry,) = _provider_entries(plane)
-    assert entry["details"] == {"hardware_bound": True, "ok": True, "air_gap": True}
+    assert entry["details"] == {
+        "hardware_bound": True,
+        "ok": True,
+        "air_gap": True,
+        "fips": FIPS_MODE,
+    }
     assert chatty.key.decode() not in plane.audit_log.read_text()
 
 
@@ -622,4 +637,9 @@ def test_a_start_the_provider_reports_as_not_ok_is_recorded_as_such(tmp_path):
     provider.ok = False
     plane = SovereignDataPlane(data_dir=str(tmp_path), key_provider=provider)
     (entry,) = _provider_entries(plane)
-    assert entry["details"] == {"hardware_bound": True, "ok": False, "air_gap": True}
+    assert entry["details"] == {
+        "hardware_bound": True,
+        "ok": False,
+        "air_gap": True,
+        "fips": FIPS_MODE,
+    }

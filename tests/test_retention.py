@@ -290,6 +290,19 @@ def test_messages_written_while_the_clock_was_behind_are_held(tmp_path):
     assert record is not None and not any(p.exists() for p in written)
 
 
+@pytest.mark.parametrize(
+    "written", ["2075-06-04T12:00:00Z", "2075-06-04T12:00:00+00:00"]
+)
+def test_a_high_water_mark_written_with_z_holds_expiry_while_the_clock_is_behind(
+    tmp_path, written
+):
+    old = _message(tmp_path, _ago(R + 35), hexpart="00000001")
+    (tmp_path / ".retention-clock.json").write_text(json.dumps({"high_water": written}))
+    bus = InterAgentCommunication(str(tmp_path))
+    assert _sweep(bus, R, NOW) is None
+    assert old.exists()
+
+
 def test_publish_notices_a_clock_that_went_back(tmp_path, monkeypatch):
     from core.kernel import agent_runtime
 

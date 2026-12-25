@@ -61,8 +61,29 @@ mgr.get_status()  # → {available_engines: [...], registered_models: n, ...}
 set_tool_dispatcher(lambda tool_calls: [...])
 ```
 **Engines:** Ollama, llama.cpp, vLLM (auto-failover). `chat_with_tools`
-falls back to `core.tools.dispatch` when present (app repo) and otherwise
-returns the call history without dispatch.
+falls back to `core/tools/dispatch.py` beside `core/kernel` when that file is
+there (app repo) and is a regular file of at most 1 MiB owned by root or the
+kernel's user, not writable by group or others, under directories that are
+each owned by root or that user and not writable by group or others (a sticky
+directory of root's passes above the directory that holds `core/tools`, not
+that directory or `core/tools`). Everything in `core/tools`, `__pycache__`
+included and down to four levels, at most 4096 entries in all, must be owned
+by root or that user and closed to group and others as well, and a link in it
+is refused. The file runs in a package `core.tools` whose only search path is
+that directory, so its relative imports find the files that were checked;
+imports from another package are Python's normal import. A refusal is checked
+again on every call, and the warning names the first entry and says whether
+its owner or its mode failed. A file that `core/tools` imports leaves its
+`__pycache__` under the process's umask: `main()` takes group and other write
+out of it, and an application that builds the kernel without `main()` keeps
+its own umask and should drop group and other write itself, or the next start
+refuses that directory. A file with an `__init__` of any suffix but `.py` in
+`core/tools` is refused, since the pinned package would not run it. It reads no
+other file of that name, and otherwise returns the
+call history without dispatch. Each call's arguments are checked
+against its tool's declared `parameters` (`inference/schema_check.py`) and a
+reply with a refused call runs none of its calls; after 2 repairs the loop
+raises `OutputCheckFailed` (`docs/AGENT_RUNTIME.md`, "Checked arguments").
 
 ### `core/kernel/agent_runtime/`: Agent Runtime
 ```python
@@ -124,10 +145,23 @@ result = sandbox.execute_python("print(2+2)")
 ```
 **Isolation:** bubblewrap namespaces (user/PID/net/mount/IPC/UTS), runs as
 `nobody`, read-only root, sized temporary file systems, seccomp-bpf profiles
-(`restricted` 36 syscalls / `strict` 54), resource limits, 30 s timeout,
+(`restricted` 48 syscalls / `strict` 66), resource limits, 30 s timeout,
 10,000 characters of output per stream. Without bubblewrap, agent code is
 refused in air-gap mode and otherwise runs in a plain subprocess with the
 same filter and limits (`docs/SANDBOX.md`, `get_capabilities()`).
+
+### `core/kernel/api_service.py`, `api_client.py`: API Service
+```python
+from core.kernel.api_client import ApiClient, socket_path
+
+client = ApiClient(socket_path(data_dir))
+client.get_status()  # the kernel's get_status(), from another process
+client.store_data(key, value)  # needs the write group
+```
+Off unless `NGARI_API_SERVICE=1`. A Unix socket under the owner-only data
+directory, so only the kernel's own user and root can connect; the peer's
+uid is checked against `sovereign/api_policy.json`, and each call is written
+to the audit log (`docs/API_SERVICE.md`).
 
 ## Tool-Calling Integration
 
@@ -147,6 +181,15 @@ out = ollama.chat_with_tools(
     model="qwen3:8b", messages=[{"role": "user", "content": "hi"}], tools=[...]
 )
 ```
+
+Each tool declares its `parameters` in the JSON Schema subset the check
+takes; a tool with parameters outside it raises `ValueError` ahead of any
+request. A call whose arguments do not fit is not dispatched, and the
+dispatcher gets only `id`, `name` and the checked `arguments` of each call.
+The loop raises `OutputCheckFailed` (a `RuntimeError`; `reason` is a fixed
+word, `tool_calls` the history of what ran) after 2 repairs, or with the
+reason `budget` when its limits run out on a refused round. Catch it as
+`core.kernel.inference.OutputCheckFailed`.
 
 ## Deployment
 

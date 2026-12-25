@@ -117,7 +117,8 @@ def test_the_queue_runs_handlers_and_records_results(scheduler, tmp_path):
     tasks = TaskScheduler(str(tmp_path)).tasks
     assert (tasks[ok].status, tasks[ok].result) == ("completed", 42)
     assert tasks[ok].started_at and tasks[ok].completed_at
-    assert (tasks[bad].status, tasks[bad].error) == ("error", "bad payload")
+    # The type alone: an error's text can hold a path or a payload.
+    assert (tasks[bad].status, tasks[bad].error) == ("error", "ValueError")
     assert tasks[missing].status == "error"
     assert "No handler registered" in tasks[missing].error
     assert scheduler.get_pending_tasks() == []
@@ -137,7 +138,8 @@ def test_a_task_with_an_odd_action_fails_alone_and_the_queue_goes_on(tmp_path, a
     assert asyncio.run(scheduler.process_queue()) == [None, 1]
     tasks = TaskScheduler(str(tmp_path)).tasks
     assert tasks["odd"].status == "error"
-    assert tasks["odd"].error == f"No handler registered for action: {action}"
+    # Set words: the action is the task file's, and may be anything.
+    assert tasks["odd"].error == "No handler registered for the action"
     assert (tasks["ok"].status, tasks["ok"].result) == ("completed", 1)
 
 

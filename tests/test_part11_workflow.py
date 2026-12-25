@@ -38,6 +38,7 @@ def site(soft_card, tmp_path, monkeypatch):
         certs[user].write_bytes(cert.public_bytes(serialization.Encoding.PEM))
     pin = tmp_path / "pin"
     pin.write_text("123456")
+    pin.chmod(0o600)
 
     def run(person, *args):
         env = {
@@ -80,11 +81,11 @@ def test_a_document_is_written_reviewed_and_approved(site, tmp_path):
     run, data, certs = site
 
     # Set up: the first operator needs no card; everything after goes through it.
-    _ok(run(None, "keys", "pin-operator", "--cert", str(certs["alice"]), "--user", "alice",
+    _ok(run(None, "keys", "pin-operator", "--without-card", "--cert", str(certs["alice"]), "--user", "alice",
             "--name", "Alice Author"))  # fmt: skip
     _ok(run("alice", "keys", "set-roles", "--user", "alice", "--roles", "admin,author"))
     for user in ("bob", "carol"):
-        _ok(run("alice", "keys", "pin-operator", "--cert", str(certs[user]), "--user", user,
+        _ok(run("alice", "keys", "pin-operator", "--without-card", "--cert", str(certs[user]), "--user", user,
                 "--name", PEOPLE[user][1]))  # fmt: skip
     _ok(run("alice", "keys", "set-roles", "--user", "bob", "--roles", "reviewer"))
     _ok(run("alice", "keys", "set-roles", "--user", "carol", "--roles", "approver"))
@@ -157,5 +158,5 @@ def test_a_document_is_written_reviewed_and_approved(site, tmp_path):
     _refused(
         run("bob", "records", "sign", str(doc), "--meaning", "review"), "is not pinned"
     )
-    _refused(run("bob", "keys", "pin-operator", "--cert", str(certs["bob"]), "--user", "bob2"),
-             "is not pinned")  # fmt: skip
+    _refused(run("bob", "keys", "pin-operator", "--without-card", "--cert", str(certs["bob"]), "--user", "bob2"),
+             "already pinned")  # fmt: skip  # the options are checked before any PIN

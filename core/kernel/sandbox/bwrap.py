@@ -15,20 +15,25 @@ Architecture:
     ├── execute_python(code, timeout, seccomp_level) -> Result
     └── get_capabilities() -> dict
 
-Seccomp levels:
-    None / ""    No seccomp filter
+Seccomp levels (seccomp_level; None means the default, "restricted"):
+    ""           No seccomp filter
     "restricted" Blocks dangerous syscalls (ptrace, bpf, module loading, etc.)
     "strict"     Also blocks networking and process creation
+    "allowlist"  Allows only the calls it names and kills on any other
 
 Dependencies: bubblewrap (bwrap) >= 0.4.0; the tmpfs mounts are sized from
 0.7.0, which added --size, and unsized before it (tmpfs_sized in
 get_capabilities()).
 """
 
+import contextlib
 import io
+import json
 import logging
+import math
 import os
 import platform
+import re
 import selectors
 import shutil
 import signal
@@ -38,6 +43,8 @@ import tempfile
 import time
 import tokenize
 from typing import Any
+
+from . import cgroup as run_cgroup
 
 logger = logging.getLogger(__name__)
 
@@ -74,15 +81,19 @@ DEFAULT_TIMEOUT = 30
 # boundary: Python offers too many ways round it (importlib, for one).
 DEFAULT_SECCOMP_LEVEL = "restricted"
 # The levels there are; any other name is refused rather than run unfiltered.
-SECCOMP_LEVELS = ("", "restricted", "strict")
+SECCOMP_LEVELS = ("", "restricted", "strict", "allowlist")
 MAX_OUTPUT = 10000
-# What one run may take. The memory limit is per process:
-# without a cgroup, several processes together are not bounded.
-MEMORY_LIMIT = 1 << 30  # RLIMIT_AS, bytes of address space
+# What one run may take. The memory limit is per process: only with a
+# cgroup (cgroup.py) are several processes together bounded by it.
+MEMORY_LIMIT = 1 << 30  # RLIMIT_AS, bytes of address space; memory.max
 TMPFS_SIZE = 64 << 20  # /tmp, and the largest file written (RLIMIT_FSIZE)
 SMALL_TMPFS_SIZE = 1 << 20  # /home, /mnt, /root, /var, /run, /dev/shm
-MAX_PROCESSES = 64  # RLIMIT_NPROC; Linux does not apply it to root's processes
+# RLIMIT_NPROC, which Linux does not apply to root's processes; pids.max
+MAX_PROCESSES = 64
 MAX_OPEN_FILES = 256  # RLIMIT_NOFILE; pipes hold kernel memory too
+# RLIMIT_CPU: a process gets SIGXCPU at its limit and SIGKILL this many
+# seconds later, so one that handles the first signal still ends.
+CPU_GRACE = 1
 
 BLOCKED_MODULES = {
     "subprocess",
@@ -300,13 +311,44 @@ def _kill_tree(proc: subprocess.Popen) -> None:
             logger.error("Cannot kill a timed-out run (pid %d): %s", proc.pid, exc)
 
 
+# Seconds to wait for a run to exit after it was killed. A run that has not
+# exited by then is reported failed, never as having succeeded.
+KILL_WAIT_SECONDS = 5.0
+
+
+class RunNotStopped(RuntimeError):
+    """A run was killed and the process has still not exited."""
+
+
+def _stop(proc: subprocess.Popen, cause: BaseException, *, tree: bool = False) -> None:
+    """Kill proc (and with tree its descendants) and wait KILL_WAIT_SECONDS
+    for it to exit. RunNotStopped, when cause is an Exception and the process
+    has not exited by then; the pid and the error type are logged, nothing
+    else."""
+    try:
+        _kill_tree(proc) if tree else proc.kill()
+    except OSError as exc:
+        logger.error("Cannot kill a run (pid %d, %s)", proc.pid, type(exc).__name__)
+    try:
+        proc.wait(timeout=KILL_WAIT_SECONDS)
+    except subprocess.TimeoutExpired:
+        logger.error(
+            "A run that was stopped did not exit (pid %d, %s)",
+            proc.pid,
+            type(cause).__name__,
+        )
+        if isinstance(cause, Exception):
+            raise RunNotStopped("the run could not be stopped") from None
+
+
 def _run_capped(cmd: list, *, timeout: float, env: dict, cwd: str, max_output: int,
                 new_session: bool = False, pass_fds=()) -> tuple[int, str, str, bool]:  # fmt: skip
     """Run cmd and read its output while it runs, keeping only the last
     max_output characters of each stream, so a run that prints gigabytes
     costs the kernel no more memory than that. (returncode, stdout, stderr,
     truncated); after the timeout the process is killed and
-    subprocess.TimeoutExpired raised. Output is decoded with replacement
+    subprocess.TimeoutExpired raised, or RunNotStopped when it has not exited
+    KILL_WAIT_SECONDS after the kill. Output is decoded with replacement
     characters: agent output need not be UTF-8."""
     keep = 4 * max_output  # bytes: a UTF-8 character is at most four
     proc = subprocess.Popen(
@@ -336,11 +378,10 @@ def _run_capped(cmd: list, *, timeout: float, env: dict, cwd: str, max_output: i
                         del tail[: len(tail) - keep]
                         dropped[key.fd] = True
         returncode = proc.wait(timeout=max(deadline - time.monotonic(), 0))
-    except BaseException:
+    except BaseException as exc:
         # bubblewrap's PID namespace ends with it; the fallback has none, so
         # its whole tree is killed (new_session is only asked for there).
-        _kill_tree(proc) if new_session else proc.kill()
-        proc.wait()
+        _stop(proc, exc, tree=new_session)
         raise
     finally:
         proc.stdout.close()
@@ -353,6 +394,35 @@ def _run_capped(cmd: list, *, timeout: float, env: dict, cwd: str, max_output: i
     return returncode, texts[0], texts[1], any(dropped.values())
 
 
+# Files of /proc that show the kernel's own memory layout, keys and modules.
+# The owner may read them, and nobody in the sandbox is the kernel's user.
+PROC_MASKED = (
+    "/proc/iomem",
+    "/proc/ioports",
+    "/proc/kallsyms",
+    "/proc/kcore",
+    "/proc/key-users",
+    "/proc/keys",
+    "/proc/latency_stats",
+    "/proc/modules",
+    "/proc/sched_debug",
+    "/proc/slabinfo",
+    "/proc/timer_list",
+    "/proc/vmallocinfo",
+)
+
+
+def _proc_masks() -> list[str]:
+    """bwrap arguments that put /dev/null over each PROC_MASKED file this
+    kernel has. One it lacks is left out: bubblewrap cannot make a file in
+    /proc to bind over."""
+    args = []
+    for path in PROC_MASKED:
+        if os.path.exists(path):
+            args.extend(["--ro-bind", "/dev/null", path])
+    return args
+
+
 def _build_bwrap_args(
     uid: int = 65534,
     gid: int = 65534,
@@ -362,8 +432,11 @@ def _build_bwrap_args(
     tmpfs_size: int = TMPFS_SIZE,
 ) -> list:
     """The bwrap argument list. Every writable mount is a sized tmpfs, so
-    agent code cannot fill the machine's memory with files: /tmp holds
-    tmpfs_size, the rest a little; /dev is read-only but for a small /dev/shm."""
+    agent code cannot fill the machine's memory with file data: /tmp holds
+    tmpfs_size, the rest a little; /dev is read-only but for a small
+    /dev/shm. The size bounds data, not the number of files: bubblewrap has
+    no option for that, and the memory empty files and directories cost is
+    bounded only by a run cgroup."""
     small = str(SMALL_TMPFS_SIZE)
     args = [
         _BWRAP_PATH,
@@ -383,6 +456,13 @@ def _build_bwrap_args(
         # terminal, change its modes or push keystrokes into it (TIOCSTI).
         "--new-session",
         "--proc",
+        "/proc",
+        *_proc_masks(),
+        # nobody in the sandbox is the kernel's own user outside, and /proc
+        # asks who owns a file, not what the process may do: when the kernel
+        # runs as root, agent code could otherwise write kernel settings
+        # under /proc/sys (the core dump handler among them).
+        "--remount-ro",
         "/proc",
         "--dev",
         "/dev",
@@ -507,28 +587,17 @@ def _wrap_python(
     limits: dict[str, int] | None = None,
 ) -> str:
     """The program the sandbox runs: the seccomp bootstrap, the import guard,
-    then code. With status_fd, the bootstrap writes one byte to it once the
+    then code. The code is compiled by that program, after the bootstrap, so
+    code that does not compile fails as code does and not as a sandbox that
+    did not start, and a traceback gives the code's own line numbers. With status_fd, the bootstrap writes one byte to it once the
     filter is in place and closes it before any agent code runs, so the
     caller can tell a refused filter from agent code that prints the same
     words and exits 1."""
-    from .seccomp import (
-        PR_SET_NO_NEW_PRIVS,
-        PR_SET_SECCOMP,
-        SECCOMP_MODE_FILTER,
-        current_arch,
-        filter_program,
-        level_rules,
-    )
+    from .seccomp import PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, SECCOMP_MODE_FILTER
 
-    _NR_LIST = _resolve_seccomp_nrs(seccomp_level)
-    here = current_arch()
+    program = _level_program(seccomp_level)
     seccomp_bootstrap = ""
-    if _NR_LIST and here is not None:
-        # The same program apply_seccomp() installs: ABI check, x32 refusal on
-        # x86_64, then the blocklist.
-        program = filter_program(
-            _NR_LIST, here[1], **level_rules(seccomp_level, here[2])
-        )
+    if program is not None:
         # Fail closed: if the filter asked for is not in place, the agent code
         # after this block never runs.
         seccomp_bootstrap = f"""
@@ -568,14 +637,19 @@ if _seccomp_error is not None:
             )
 
     if limits:
-        # Before anything else; a hard limit already lower is kept.
+        # Before anything else; a hard limit already lower is kept. The CPU
+        # limit's hard value is CPU_GRACE above its soft one.
+        pairs = [
+            (name, value, value + (CPU_GRACE if name == "RLIMIT_CPU" else 0))
+            for name, value in sorted(limits.items())
+        ]
         seccomp_bootstrap = (
             "import resource as _resource\n"
-            f"for _name, _value in {sorted(limits.items())!r}:\n"
-            "    _hard = _resource.getrlimit(getattr(_resource, _name))[1]\n"
-            "    if _hard != _resource.RLIM_INFINITY:\n"
-            "        _value = min(_value, _hard)\n"
-            "    _resource.setrlimit(getattr(_resource, _name), (_value, _value))\n"
+            f"for _name, _soft, _hard in {pairs!r}:\n"
+            "    _limit = _resource.getrlimit(getattr(_resource, _name))[1]\n"
+            "    if _limit != _resource.RLIM_INFINITY:\n"
+            "        _soft, _hard = min(_soft, _limit), min(_hard, _limit)\n"
+            "    _resource.setrlimit(getattr(_resource, _name), (_soft, _hard))\n"
         ) + seccomp_bootstrap
 
     noops = """
@@ -596,7 +670,7 @@ def _restricted_import(name, *args, **kw):
     return _old_import(name, *args, **kw)
 __b.__import__ = _restricted_import
 {noops}
-{code}
+exec(__b.compile({code!r}, {AGENT_CODE_NAME!r}, "exec"))
 """
 
 
@@ -622,18 +696,77 @@ def _resolve_seccomp_nrs(level: str) -> list:
     return sorted(set(nrs))
 
 
+def _level_program(level: str) -> list | None:
+    """The filter a level installs on this machine, as (code, jt, jf, k)
+    tuples, or None when the level asks for none or the machine has no
+    syscall table. For a blocklist level it is the program the bootstrap
+    installs: ABI check, x32 refusal on x86_64, then the list."""
+    from .seccomp import allowlist_program, current_arch, filter_program, level_rules
+
+    here = current_arch()
+    if here is None:
+        return None
+    if level == "allowlist":
+        return allowlist_program(here[1], here[2])
+    nrs = _resolve_seccomp_nrs(level)
+    if not nrs:
+        return None
+    return filter_program(nrs, here[1], **level_rules(level, here[2]))
+
+
+# The file name a traceback gives for agent code.
+AGENT_CODE_NAME = "<agent code>"
+
 # The error a result carries when a filter was asked for and not installed.
 SECCOMP_NOT_INSTALLED = "seccomp_not_installed"
 # The error when the run never reached the bootstrap that installs it:
 # bubblewrap or Python could not start.
 SANDBOX_NOT_STARTED = "sandbox_not_started"
+# The error when a run with a filter ended on SIGSYS, the signal a filter
+# kills with. bubblewrap reports its child's signal as 128 plus the number.
+SECCOMP_KILLED = "seccomp_killed"
+_SIGSYS_EXITS = (-signal.SIGSYS, 128 + signal.SIGSYS)
+# The error when a run ended on SIGXCPU, the signal a process gets at its
+# CPU time limit.
+CPU_LIMIT = "cpu_limit"
+_SIGXCPU_EXITS = (-signal.SIGXCPU, 128 + signal.SIGXCPU)
+# The errors a run cgroup adds: it could not be made, the run could not join
+# it (the code was not run either way), or the kernel killed a process of the
+# run at the group's memory limit.
+CGROUP_UNAVAILABLE = "cgroup_unavailable"
+CGROUP_NOT_JOINED = "cgroup_not_joined"
+OUT_OF_MEMORY = "out_of_memory"
+
+
+def _run_error(
+    filter_error: str,
+    pipe: tuple[int, int] | None,
+    exit_code: int,
+    group: run_cgroup.Outcome | None = None,
+) -> str:
+    """The result's error once the run is over: that it never joined its
+    cgroup, what the bootstrap reported, OUT_OF_MEMORY when the kernel killed
+    a process at the group's memory limit, SECCOMP_KILLED when a filter was
+    in place and the run ended on SIGSYS, or CPU_LIMIT when it ended on
+    SIGXCPU."""
+    if group is not None and not group.joined:
+        return CGROUP_NOT_JOINED
+    if filter_error:
+        return filter_error
+    if group is not None and not group.started:
+        return SANDBOX_NOT_STARTED
+    if group is not None and group.oom_kills:
+        return OUT_OF_MEMORY
+    if pipe is not None and exit_code in _SIGSYS_EXITS:
+        return SECCOMP_KILLED
+    if exit_code in _SIGXCPU_EXITS:
+        return CPU_LIMIT
+    return ""
 
 
 def _filter_pipe(seccomp_level: str) -> tuple[int, int] | None:
     """A pipe for the bootstrap to report through, when a filter will be built."""
-    from .seccomp import current_arch
-
-    if not _resolve_seccomp_nrs(seccomp_level) or current_arch() is None:
+    if _level_program(seccomp_level) is None:
         return None
     return os.pipe()
 
@@ -642,18 +775,291 @@ def _filter_error(pipe: tuple[int, int] | None) -> str:
     """The result's error from what the bootstrap reported: "" when the
     filter is in place or none was asked for, SECCOMP_NOT_INSTALLED when it
     said the filter was refused, SANDBOX_NOT_STARTED when it never reported.
-    Read once the run is over, with the write end closed here."""
+    Read once the run is over, with the write end closed here. The read does
+    not wait: a process that holds the write end and has not reported is a
+    run that never started."""
     if pipe is None:
         return ""
     read_end, write_end = pipe
     os.close(write_end)
     try:
-        status = os.read(read_end, 1)
+        os.set_blocking(read_end, False)
+        try:
+            status = os.read(read_end, 1)
+        except BlockingIOError:
+            status = b""
     finally:
         os.close(read_end)
     if status == b"1":
         return ""
     return SECCOMP_NOT_INSTALLED if status == b"0" else SANDBOX_NOT_STARTED
+
+
+# -- kernel modules on untrusted input (run_module) -----------------------------------
+
+# What one run_module run may take. A caller may lower each; none can be raised.
+MODULE_LIMITS = {
+    "timeout": 20,  # seconds of wall time; also RLIMIT_CPU
+    "memory": 512 << 20,  # RLIMIT_AS, bytes of address space; memory.max
+    "tmpfs": 16 << 20,  # /tmp, and the largest file written (RLIMIT_FSIZE)
+    "input": 32 << 20,  # bytes on standard input
+    "output": 8 << 20,  # bytes of the JSON document on standard output
+}
+MODULE_MAX_STDERR = 2 << 10  # bytes of standard error read, never logged
+MODULE_PROCESSES = 16  # RLIMIT_NPROC; pids.max with a run cgroup
+MODULE_OPEN_FILES = 64  # RLIMIT_NOFILE
+# The allowlist level: only the calls it names; any other kills the run.
+MODULE_SECCOMP_LEVEL = "allowlist"
+MODULE_MAX_INT_DIGITS = 20  # digits of one integer in the document
+MODULE_MAX_NUMBER = 64  # characters of one other number in the document
+# Where the bound package's parent is inside the sandbox.
+MODULE_ROOT = "/ngari"
+# The package run_module binds by default: core/kernel/intake.
+INTAKE_PACKAGE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "intake"
+)
+
+# The reasons a run_module run fails, each a fixed word. Nothing the module
+# writes is ever part of one.
+MODULE_TIMEOUT = "timeout"
+MODULE_KILLED = "killed"
+MODULE_NOT_STOPPED = "not_stopped"
+MODULE_TOO_LARGE = "too_large"
+MODULE_BAD_EXIT = "bad_exit"
+MODULE_BAD_OUTPUT = "bad_output"
+MODULE_REASONS = (
+    "sandbox_unavailable",
+    SANDBOX_NOT_STARTED,
+    SECCOMP_NOT_INSTALLED,
+    SECCOMP_KILLED,
+    CPU_LIMIT,
+    CGROUP_UNAVAILABLE,
+    CGROUP_NOT_JOINED,
+    OUT_OF_MEMORY,
+    MODULE_TIMEOUT,
+    MODULE_KILLED,
+    MODULE_NOT_STOPPED,
+    MODULE_TOO_LARGE,
+    MODULE_BAD_EXIT,
+    MODULE_BAD_OUTPUT,
+)
+_KILLED_EXITS = (-signal.SIGKILL, 128 + signal.SIGKILL)
+_NAME = re.compile(r"[a-z_][a-z0-9_]*")
+_ARG = re.compile(r"[a-z0-9_]{1,32}")
+
+
+class ModuleResult:
+    """What run_module gives back: ok and the parsed JSON document as output,
+    or ok False, output None and reason, one of MODULE_REASONS. It holds no
+    text from the module's standard error."""
+
+    __slots__ = ("elapsed_seconds", "ok", "output", "reason")
+
+    def __init__(self, ok: bool, output: Any = None, reason: str = "",
+                 elapsed_seconds: float = 0.0):  # fmt: skip
+        self.ok = ok
+        self.output = output
+        self.reason = reason
+        self.elapsed_seconds = elapsed_seconds
+
+
+def _module_limits(limits: dict | None) -> dict[str, int]:
+    """MODULE_LIMITS with the caller's lower values. ValueError for a name
+    that is not a limit, or a value that is not a whole number from 1 to
+    the default."""
+    merged = dict(MODULE_LIMITS)
+    for name, value in (limits or {}).items():
+        if name not in MODULE_LIMITS:
+            raise ValueError(f"{name!r} is not one of {sorted(MODULE_LIMITS)}")
+        if (isinstance(value, bool) or not isinstance(value, int)
+                or not 1 <= value <= MODULE_LIMITS[name]):  # fmt: skip
+            raise ValueError(
+                f"{name} must be a whole number from 1 to {MODULE_LIMITS[name]}"
+            )
+        merged[name] = value
+    return merged
+
+
+def _module_code(module: str, args: tuple) -> str:
+    """The program that runs module as __main__ with args as sys.argv[1:],
+    from the bound package under MODULE_ROOT."""
+    return (
+        "import sys\n"
+        f"sys.path.insert(0, {MODULE_ROOT!r})\n"
+        f"sys.argv = [{module!r}, *{list(args)!r}]\n"
+        "import runpy\n"
+        f"runpy.run_module({module!r}, run_name='__main__', alter_sys=True)\n"
+    )
+
+
+class _TooLarge(Exception):
+    """Standard output went over its cap; the run was killed."""
+
+
+def _run_piped(cmd: list, *, data: bytes, timeout: float, env: dict, cwd: str,
+               max_stdout: int, pass_fds=()) -> tuple[int, bytes, bytes]:  # fmt: skip
+    """Run cmd with data on its standard input through a pipe, and read its
+    output while it runs: all of standard output up to max_stdout bytes,
+    and the last MODULE_MAX_STDERR bytes of standard error. (returncode,
+    stdout, stderr). More standard output kills the run and raises
+    _TooLarge; after the timeout the run is killed and
+    subprocess.TimeoutExpired raised."""
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=env, cwd=cwd, pass_fds=pass_fds,
+    )  # fmt: skip
+    out, err = bytearray(), bytearray()
+    view, sent = memoryview(data), 0
+    deadline = time.monotonic() + timeout
+    try:
+        os.set_blocking(proc.stdin.fileno(), False)
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            selector.register(proc.stderr, selectors.EVENT_READ)
+            selector.register(proc.stdin, selectors.EVENT_WRITE)
+            while selector.get_map():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                for key, _ in selector.select(left):
+                    if key.fileobj is proc.stdin:
+                        try:
+                            sent += os.write(key.fd, view[sent : sent + 65536])
+                        except BlockingIOError:
+                            continue
+                        except BrokenPipeError:
+                            sent = len(data)  # it stopped reading; it says why
+                        if sent >= len(data):
+                            selector.unregister(proc.stdin)
+                            proc.stdin.close()
+                        continue
+                    chunk = os.read(key.fd, 65536)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                    elif key.fileobj is proc.stdout:
+                        out += chunk
+                        if len(out) > max_stdout:
+                            raise _TooLarge
+                    else:
+                        err += chunk
+                        del err[: max(len(err) - MODULE_MAX_STDERR, 0)]
+        returncode = proc.wait(timeout=max(deadline - time.monotonic(), 0))
+    except BaseException as exc:
+        _stop(proc, exc)
+        raise
+    finally:
+        view.release()
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            with contextlib.suppress(OSError):
+                pipe.close()
+    return returncode, bytes(out), bytes(err)
+
+
+def _refuse_constant(name: str):
+    raise ValueError("not JSON")
+
+
+def _unique(pairs: list) -> dict:
+    keys = [key for key, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("a key is repeated")
+    return dict(pairs)
+
+
+def _integer(digits: str) -> int:
+    # Checked before int() reads it: a long integer costs time to read.
+    if len(digits.lstrip("-")) > MODULE_MAX_INT_DIGITS:
+        raise ValueError("an integer is too long")
+    return int(digits)
+
+
+def _real(digits: str) -> float:
+    if len(digits) > MODULE_MAX_NUMBER:
+        raise ValueError("a number is too long")
+    return float(digits)
+
+
+def _module_output(stdout: bytes) -> Any:
+    """The one JSON document stdout holds. ValueError when it is not UTF-8,
+    not one document, repeats a key, holds NaN or an infinity, an integer
+    of more than MODULE_MAX_INT_DIGITS digits or another number of more
+    than MODULE_MAX_NUMBER characters, or nests too deep for the parser."""
+    try:
+        return json.loads(
+            stdout.decode("utf-8"),
+            object_pairs_hook=_unique,
+            parse_constant=_refuse_constant,
+            parse_int=_integer,
+            parse_float=_real,
+        )
+    except RecursionError as exc:  # a UnicodeDecodeError is a ValueError
+        raise ValueError("not JSON") from exc
+
+
+def _module_reason(group_error: str, exit_code: int, stderr: bytes) -> str:
+    """The reason a run that ended on its own failed, or "": what the
+    sandbox found first, then a kill, then the exit code. Standard error
+    only tells a module out of memory from other failures."""
+    if group_error:
+        return group_error
+    if exit_code in _KILLED_EXITS:
+        return MODULE_KILLED
+    if exit_code != 0:
+        return OUT_OF_MEMORY if b"MemoryError" in stderr else MODULE_BAD_EXIT
+    return ""
+
+
+# What a run may be given beyond its code (execute_python): descriptors it
+# inherits, environment variables, and files bound read-only under
+# EXTRA_ROOT. The gateway's client uses all three (docs/SANDBOX.md).
+EXTRA_ROOT = "/ngari/"
+MAX_INHERITED = 8
+MAX_ENV_VALUE = 4096
+_ENV_NAME = re.compile(r"NGARI_[A-Z0-9_]{1,64}", re.ASCII)
+ENV_PATH = "PYTHONPATH"
+
+
+def _run_extras(
+    inherit_fds, env, bind_files
+) -> tuple[tuple[int, ...], dict[str, str], list[tuple[str, str]]]:
+    """The descriptors, environment and file binds of one run, checked:
+    ValueError for a descriptor that is not a whole number from 3 up (the
+    run's own 0, 1 and 2 are not given away) or is named twice, more than
+    MAX_INHERITED of them, a variable that is not `NGARI_` and capitals or
+    PYTHONPATH, a value that is not text of at most MAX_ENV_VALUE characters
+    with no NUL, and a bind whose destination is not an absolute path under
+    EXTRA_ROOT without `..` or whose source is not an absolute path."""
+    fds = tuple(inherit_fds)
+    if (
+        len(fds) > MAX_INHERITED
+        or len(set(fds)) != len(fds)
+        or any(type(fd) is not int or fd < 3 for fd in fds)
+    ):
+        raise ValueError("inherit_fds are whole numbers from 3, each once")
+    variables = dict(env or {})
+    for name, value in variables.items():
+        if not (
+            isinstance(name, str)
+            and (_ENV_NAME.fullmatch(name) or name == ENV_PATH)
+            and isinstance(value, str)
+            and len(value) <= MAX_ENV_VALUE
+            and "\0" not in value
+        ):
+            raise ValueError("env names NGARI_ variables or PYTHONPATH, with text")
+    binds = []
+    for source, target in bind_files:
+        if not (
+            isinstance(source, str)
+            and os.path.isabs(source)
+            and "\0" not in source
+            and isinstance(target, str)
+            and target.startswith(EXTRA_ROOT)
+            and ".." not in target.split("/")
+            and "\0" not in target
+        ):
+            raise ValueError("a bound file goes to an absolute path under /ngari/")
+        binds.append((source, target))
+    return fds, variables, binds
 
 
 class BwrapSandbox:
@@ -668,13 +1074,39 @@ class BwrapSandbox:
         memory_limit: int = MEMORY_LIMIT,
         tmpfs_size: int = TMPFS_SIZE,
         max_processes: int = MAX_PROCESSES,
+        cpu_seconds: int | None = None,
+        cgroup: str | None = None,
     ):
         """extra_ro_binds: (host path, sandbox path) pairs bound read-only,
         for agent code that needs a host directory such as a dataset. nobody
         in the sandbox is the kernel's own user outside, so agent code reads
         any file there the kernel's user can, whatever its mode says.
         memory_limit (bytes of address space per process), tmpfs_size (bytes
-        of /tmp, and of the largest file) and max_processes bound one run."""
+        of /tmp, and of the largest file) and max_processes bound one run.
+        cpu_seconds is the CPU time one process may use; None is the run's
+        timeout times the CPUs the kernel may use, the most a process could
+        use before the timeout. cgroup is a cgroup v2 group the kernel may
+        create children in (default: NGARI_SANDBOX_CGROUP); with one, each run
+        gets its own group, memory_limit and max_processes bound the run as a
+        whole, and a run that cannot have its group is refused."""
+        if cpu_seconds is not None and (
+            isinstance(cpu_seconds, bool)
+            or not isinstance(cpu_seconds, int)
+            or cpu_seconds < 1
+        ):
+            raise ValueError("cpu_seconds must be a whole number of seconds, 1 or more")
+        self.cpu_seconds = cpu_seconds
+        self.cgroup = cgroup if cgroup is not None else run_cgroup.configured()
+        self._group_limits = {"memory_max": memory_limit, "pids_max": max_processes}
+        if self.cgroup is not None:
+            why = run_cgroup.problem(self.cgroup)
+            if why is not None:
+                logger.error(
+                    "Agent code will not run: %s names a cgroup that cannot be "
+                    "used (%s)",
+                    run_cgroup.CGROUP_ENV,
+                    why,
+                )
         self.timeout = timeout
         self.max_output = max_output
         self.tmpfs_size = tmpfs_size
@@ -713,19 +1145,67 @@ class BwrapSandbox:
                         "was passed"
                     )
 
-    def _refuse(self, start: float) -> SandboxResult:
+    def _run_limits(self, timeout: float) -> dict[str, int]:
+        """The limits for one run: the fixed ones and the CPU time, which
+        follows the run's timeout unless cpu_seconds was given."""
+        cpu = self.cpu_seconds
+        if cpu is None:
+            cpu = math.ceil(timeout) * len(os.sched_getaffinity(0))
+        return {**self.limits, "RLIMIT_CPU": max(cpu, 1)}
+
+    def _group(self) -> run_cgroup.RunGroup | None:
+        """A cgroup for one run, or None when none is configured.
+        CgroupError when one is configured and cannot be made."""
+        if self.cgroup is None:
+            return None
+        return run_cgroup.RunGroup(self.cgroup, **self._group_limits)
+
+    @staticmethod
+    def _refuse_cgroup(start: float, why: Exception) -> SandboxResult:
         return SandboxResult(
-            stderr="bubblewrap is not available and "
-            f"{REQUIRE_BWRAP_ENV}=1 or air-gap mode is on; the code was not run",
+            stderr=f"The run's cgroup could not be made ({why}); the code was not run",
+            exit_code=-1,
+            elapsed_seconds=time.monotonic() - start,
+            error=CGROUP_UNAVAILABLE,
+        )
+
+    def _refuse(self, start: float, extras: bool = False) -> SandboxResult:
+        reason = (
+            "bubblewrap is not available and the run was given descriptors, "
+            "variables or files that only a sandbox may take"
+            if extras
+            else "bubblewrap is not available and "
+            f"{REQUIRE_BWRAP_ENV}=1 or air-gap mode is on"
+        )
+        return SandboxResult(
+            stderr=f"{reason}; the code was not run",
             exit_code=-1,
             elapsed_seconds=time.monotonic() - start,
             error="sandbox_unavailable",
         )
 
     def execute_python(
-        self, code: str, timeout: int | None = None, seccomp_level: str | None = None
+        self,
+        code: str,
+        timeout: int | None = None,
+        seccomp_level: str | None = None,
+        *,
+        inherit_fds=(),
+        env: dict | None = None,
+        bind_files=(),
     ) -> SandboxResult:
+        """Run code and give its result. inherit_fds are descriptors of the
+        caller that the run inherits under the same numbers and that stay the
+        caller's to close; env adds `NGARI_` variables and PYTHONPATH to the
+        run's environment; bind_files are (host file, path under /ngari/)
+        pairs bound read-only. All three need bubblewrap: without it the run
+        is refused (`sandbox_unavailable`), since a descriptor or a file
+        handed to a plain subprocess would reach the host's network and
+        files. A seccomp_level or an argument that is not valid raises
+        ValueError before anything runs."""
         start = time.monotonic()
+        fds, variables, binds = _run_extras(inherit_fds, env, bind_files)
+        extras = bool(fds or variables or binds)
         if seccomp_level is None:
             seccomp_level = DEFAULT_SECCOMP_LEVEL
         if seccomp_level not in SECCOMP_LEVELS:
@@ -734,8 +1214,8 @@ class BwrapSandbox:
                 f"seccomp_level {seccomp_level!r} is not one of {SECCOMP_LEVELS}"
             )
         if not _has_bwrap():
-            if self.require_bwrap:
-                return self._refuse(start)
+            if self.require_bwrap or extras:
+                return self._refuse(start, extras and not self.require_bwrap)
             return self._fallback_subprocess(
                 code, timeout or self.timeout, start, seccomp_level=seccomp_level
             )
@@ -743,35 +1223,54 @@ class BwrapSandbox:
         sanitized = _sanitize_code(code)
         effective_timeout = timeout or self.timeout
         bwrap_args = _build_bwrap_args(
-            extra_ro_binds=self.extra_ro_binds, tmpfs_size=self.tmpfs_size
+            extra_ro_binds=[*self.extra_ro_binds, *binds], tmpfs_size=self.tmpfs_size
         )
 
         try:
+            group = self._group()
+        except run_cgroup.CgroupError as exc:
+            return self._refuse_cgroup(start, exc)
+        try:
             # Made inside the try, so every way out closes it.
             pipe = _filter_pipe(seccomp_level)
+            outcome = None
             try:
                 wrapped = _wrap_python(
                     sanitized, BLOCKED_MODULES, seccomp_level=seccomp_level,
-                    status_fd=pipe[1] if pipe else None, limits=self.limits,
+                    status_fd=pipe[1] if pipe else None,
+                    limits=self._run_limits(effective_timeout),
                 )  # fmt: skip
                 cmd = bwrap_args + ["python3", "-c", wrapped]
+                held = (*fds, *(pipe[1:] if pipe else ()))
+                if group is not None:
+                    cmd, held = group.command(cmd), (*held, *group.pass_fds)
                 code_, stdout, stderr, truncated = _run_capped(
                     cmd,
                     timeout=effective_timeout,
-                    env={"PATH": "/usr/bin:/bin", "HOME": "/tmp"},  # nosec B108 - sandboxed HOME on namespace tmpfs
+                    env={
+                        "PATH": "/usr/bin:/bin",
+                        "HOME": "/tmp",  # nosec B108 - sandboxed HOME on namespace tmpfs
+                        **variables,
+                    },
                     cwd="/tmp",  # nosec B108 - sandboxed process cwd on its own tmpfs
                     max_output=self.max_output,
-                    pass_fds=pipe[1:] if pipe else (),
+                    pass_fds=held,
                 )
             finally:
-                error = _filter_error(pipe)
+                try:
+                    if group is not None:
+                        outcome = group.finish()
+                finally:
+                    error = _filter_error(pipe)
+            if outcome is not None and outcome.joined and not outcome.started:
+                raise FileNotFoundError(bwrap_args[0])
             return SandboxResult(
                 stdout=stdout,
                 stderr=stderr,
                 exit_code=code_,
                 elapsed_seconds=time.monotonic() - start,
                 truncated=truncated,
-                error=error,
+                error=_run_error(error, pipe, code_, outcome),
             )
         except subprocess.TimeoutExpired:
             return SandboxResult(
@@ -781,8 +1280,8 @@ class BwrapSandbox:
                 error=f"timeout:{effective_timeout}s",
             )
         except FileNotFoundError:
-            if self.require_bwrap:
-                return self._refuse(start)
+            if self.require_bwrap or extras:
+                return self._refuse(start, extras and not self.require_bwrap)
             return self._fallback_subprocess(
                 code, effective_timeout, start, seccomp_level=seccomp_level
             )
@@ -794,6 +1293,132 @@ class BwrapSandbox:
                 elapsed_seconds=elapsed,
                 error=str(e),
             )
+        finally:
+            # Whatever stopped the run, its group goes, with the descriptors
+            # it holds.
+            if group is not None:
+                group.finish()
+
+    def run_module(
+        self,
+        module: str,
+        data: bytes,
+        limits: dict | None = None,
+        *,
+        args: tuple = (),
+        package: str | None = None,
+    ) -> ModuleResult:
+        """Run a kernel module on untrusted input: module (a dotted name in
+        package, which defaults to INTAKE_PACKAGE) runs as __main__ in
+        bubblewrap under the allowlist seccomp profile, with data on its
+        standard input through a pipe and args, fixed words, as sys.argv[1:].
+        The package directory is the only host path bound beyond the system
+        ones, read-only. Its standard output must be one JSON document of
+        at most limits["output"] bytes, which is returned parsed.
+
+        This is kernel code, so it is not renamed as agent code is. The
+        sandbox's own extra_ro_binds are not bound. Every failure gives
+        ok False and a fixed reason word; there is no run without
+        bubblewrap. limits lowers MODULE_LIMITS. ValueError for a module
+        name, an argument or a limit that is refused; TypeError when data
+        is not bytes."""
+        start = time.monotonic()
+        package = os.path.abspath(package or INTAKE_PACKAGE)
+        name = os.path.basename(package)
+        parts = module.split(".") if isinstance(module, str) else []
+        if (len(parts) < 2 or parts[0] != name
+                or not all(_NAME.fullmatch(part) for part in parts)):  # fmt: skip
+            raise ValueError("module must be a dotted name inside the package")
+        args = tuple(args)
+        if not all(isinstance(arg, str) and _ARG.fullmatch(arg) for arg in args):
+            raise ValueError("each argument must be a word of a-z, 0-9 and _")
+        if not isinstance(data, bytes):
+            raise TypeError("data must be bytes")
+        cap = _module_limits(limits)
+
+        def failed(reason: str) -> ModuleResult:
+            return ModuleResult(
+                False, reason=reason, elapsed_seconds=time.monotonic() - start
+            )
+
+        if len(data) > cap["input"]:
+            return failed(MODULE_TOO_LARGE)
+        if not _has_bwrap():
+            return failed("sandbox_unavailable")
+        if _level_program(MODULE_SECCOMP_LEVEL) is None:
+            return failed(SECCOMP_NOT_INSTALLED)  # no filter for this machine
+        bwrap_args = _build_bwrap_args(
+            extra_ro_binds=[(package, f"{MODULE_ROOT}/{name}")], tmpfs_size=cap["tmpfs"]
+        )
+        rlimits = {
+            "RLIMIT_AS": cap["memory"],
+            "RLIMIT_FSIZE": cap["tmpfs"],
+            "RLIMIT_NPROC": MODULE_PROCESSES,
+            "RLIMIT_NOFILE": MODULE_OPEN_FILES,
+            "RLIMIT_CPU": cap["timeout"],
+        }
+        group = None
+        try:
+            if self.cgroup is not None:
+                group = run_cgroup.RunGroup(
+                    self.cgroup, memory_max=cap["memory"], pids_max=MODULE_PROCESSES
+                )
+        except run_cgroup.CgroupError:
+            return failed(CGROUP_UNAVAILABLE)
+        try:
+            pipe = _filter_pipe(MODULE_SECCOMP_LEVEL)
+            outcome = None
+            try:
+                wrapped = _wrap_python(
+                    _module_code(module, args), set(), seccomp_level=MODULE_SECCOMP_LEVEL,
+                    status_fd=pipe[1], limits=rlimits,
+                )  # fmt: skip
+                # -I: no environment or user site; -S: no site module and
+                # no .pth files; -B: no bytecode written.
+                cmd = bwrap_args + ["python3", "-I", "-S", "-B", "-c", wrapped]
+                fds = pipe[1:]
+                if group is not None:
+                    cmd, fds = group.command(cmd), (*fds, *group.pass_fds)
+                code_, stdout, stderr = _run_piped(
+                    cmd,
+                    data=data,
+                    timeout=cap["timeout"],
+                    env={"PATH": "/usr/bin:/bin", "HOME": "/tmp"},  # nosec B108 - sandboxed HOME on namespace tmpfs
+                    cwd="/tmp",  # nosec B108 - sandboxed process cwd on its own tmpfs
+                    max_stdout=cap["output"],
+                    pass_fds=fds,
+                )
+            finally:
+                try:
+                    if group is not None:
+                        outcome = group.finish()
+                finally:
+                    error = _filter_error(pipe)
+            if outcome is not None and outcome.joined and not outcome.started:
+                return failed("sandbox_unavailable")
+            reason = _module_reason(
+                _run_error(error, pipe, code_, outcome), code_, stderr
+            )
+            if reason:
+                return failed(reason)
+            try:
+                output = _module_output(stdout)
+            except ValueError:
+                return failed(MODULE_BAD_OUTPUT)
+            return ModuleResult(True, output, elapsed_seconds=time.monotonic() - start)
+        except subprocess.TimeoutExpired:
+            return failed(MODULE_TIMEOUT)
+        except _TooLarge:
+            return failed(MODULE_TOO_LARGE)
+        except RunNotStopped:
+            return failed(MODULE_NOT_STOPPED)
+        except FileNotFoundError:
+            return failed("sandbox_unavailable")
+        except Exception:  # noqa: BLE001 - sandbox boundary: a fixed reason, no text
+            return failed(SANDBOX_NOT_STARTED)
+        finally:
+            if group is not None:
+                group.finish()
 
     def _fallback_subprocess(
         self, code: str, timeout: int, start: float, seccomp_level: str = ""
@@ -801,35 +1426,49 @@ class BwrapSandbox:
         sanitized = _sanitize_code(code)
         workdir = None
         try:
+            group = self._group()
+        except run_cgroup.CgroupError as exc:
+            return self._refuse_cgroup(start, exc)
+        try:
             # A private working directory and -I (no current directory on
             # sys.path): from host /tmp, a ctypes.py anyone planted there
             # would run as the kernel's user before the filter is in place.
             workdir = tempfile.mkdtemp(prefix="ngari-sandbox-")
             # Made inside the try, so every way out closes it.
             pipe = _filter_pipe(seccomp_level)
+            outcome = None
             try:
                 wrapped = _wrap_python(
                     sanitized, BLOCKED_MODULES, seccomp_level=seccomp_level,
-                    status_fd=pipe[1] if pipe else None, limits=self.limits,
+                    status_fd=pipe[1] if pipe else None,
+                    limits=self._run_limits(timeout),
                 )  # fmt: skip
+                cmd = [sys.executable, "-I", "-c", wrapped]
+                fds = pipe[1:] if pipe else ()
+                if group is not None:
+                    cmd, fds = group.command(cmd), (*fds, *group.pass_fds)
                 code_, stdout, stderr, truncated = _run_capped(
-                    [sys.executable, "-I", "-c", wrapped],
+                    cmd,
                     timeout=timeout,
                     env={},
                     cwd=workdir,
                     max_output=self.max_output,
                     new_session=True,  # no controlling terminal
-                    pass_fds=pipe[1:] if pipe else (),
+                    pass_fds=fds,
                 )
             finally:
-                error = _filter_error(pipe)
+                try:
+                    if group is not None:
+                        outcome = group.finish()
+                finally:
+                    error = _filter_error(pipe)
             return SandboxResult(
                 stdout=stdout,
                 stderr=stderr,
                 exit_code=code_,
                 elapsed_seconds=time.monotonic() - start,
                 truncated=truncated,
-                error=error,
+                error=_run_error(error, pipe, code_, outcome),
             )
         except subprocess.TimeoutExpired:
             return SandboxResult(
@@ -847,8 +1486,15 @@ class BwrapSandbox:
                 error=str(e),
             )
         finally:
+            # Whatever stopped the run, its group and its directory go. The
+            # group first: it holds descriptors, and with none to spare the
+            # tree cannot be walked; an empty directory needs none.
+            if group is not None:
+                group.finish()
             if workdir is not None:
                 shutil.rmtree(workdir, ignore_errors=True)
+                with contextlib.suppress(OSError):
+                    os.rmdir(workdir)
 
     _SECCOMP_PROBE = (
         "import socket\n"
@@ -882,11 +1528,18 @@ class BwrapSandbox:
         return [self.execute_python(code, timeout) for code in code_snippets]
 
     def get_capabilities(self) -> dict:
-        from .seccomp import DANGEROUS_SYSCALLS, NETWORK_SYSCALLS, PROCESS_SYSCALLS
+        from .seccomp import (
+            DANGEROUS_SYSCALLS,
+            NETWORK_SYSCALLS,
+            PROCESS_SYSCALLS,
+            get_profile,
+        )
 
+        allowed = get_profile("allowlist")["allowed_syscalls"]
         probe = probe_bwrap(self.extra_ro_binds)
         works = probe["ok"]
         seccomp_probe = self.probe_seccomp()
+        cgroup_probe = run_cgroup.probe(self.cgroup)
         if works:
             kind = "bubblewrap"
         elif _has_bwrap():
@@ -907,7 +1560,16 @@ class BwrapSandbox:
             "tmpfs_sized": works and _sizes_tmpfs(_BWRAP_PATH),
             "seccomp_enabled": seccomp_probe["ok"],
             "seccomp_probe": seccomp_probe,
+            # Whether a run gets a cgroup of its own, from a real one.
+            "cgroup_limits": cgroup_probe["ok"],
+            "cgroup_probe": cgroup_probe,
             "seccomp_profiles": {
+                "allowlist": {
+                    "syscalls_allowed": allowed,
+                    "count": len(allowed),
+                    "clone_threads_only": True,
+                    "default_action": "kill_process",
+                },
                 "restricted": {
                     "syscalls_blocked": DANGEROUS_SYSCALLS,
                     "count": len(DANGEROUS_SYSCALLS),

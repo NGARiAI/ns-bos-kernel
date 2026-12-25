@@ -58,6 +58,28 @@ A loopback call is never sent through an environment proxy (`HTTP_PROXY`,
 `ALL_PROXY`), in either mode, so a proxy variable on the machine cannot route
 `http://127.0.0.1:11434` off it.
 
+The gateway proxy (`GATEWAY.md`) reaches one engine at `127.0.0.1` or `::1`,
+given as a literal: a name or any other address is refused when the engine is
+built, whether the gap is on or off. It follows no redirect and uses no
+environment proxy, and it opens no listening socket.
+
+With `NGARI_GATEWAY=1` an application that holds the `Gateway` starts agent code
+through `Gateway.launcher.run`, and that run has one way to a model: the
+descriptor it is given, which leads to the gateway. The kernel's own start runs
+no agent code. The run has no network, so an engine's loopback port is out of
+its reach, and the gateway checks the key, the model, the tools and the budget
+of each request (`GATEWAY.md`, Starting the gateway). A process on the host is not held to that: it can
+connect to an engine's loopback port directly, with no key and no entry in the
+audit log, until the operating system confines the engines. `ns-bos posture`
+fails `engines_bypass` while an engine listens where a host process can reach
+it (`POSTURE.md`).
+
+The audit export (`SIEM_EXPORT.md`) sends only to a Unix socket or a
+loopback TCP port, which leave nothing off the machine, so it works with
+the gap on. No other target is taken with the gap on or off: a LAN address,
+a name or UDP is refused when the target is set and again when the export
+runs.
+
 ## Overrides
 
 `OllamaInterface(base_url, air_gap=False)` (and the other two clients) takes
@@ -88,11 +110,47 @@ measures; it does not verify that nothing left the box. `data_sovereignty`
 stays about the data (audit, key, telemetry) and does not depend on this
 setting.
 
+## Running with no network
+
+`make zero-egress` (`scripts/zero_egress.py`) starts `python -m core.kernel`
+twice, looks at it for a few seconds once it says it has started, and stops
+it with SIGTERM:
+
+- On the machine's own network, the sockets the process holds are read from
+  `/proc`. None may listen, none may be UDP, and none may have a remote
+  address that is not loopback or unset. The byte counters of every interface
+  but `lo` are read from `/proc/net/dev` before and after and reported, not
+  judged: every process on the machine shares them.
+- In a network namespace with no interface but `lo`, made with `unshare --net
+  --map-root-user`, a control connection to a non-loopback address must fail,
+  which shows the namespace is cut off. The kernel must still start, run and
+  stop cleanly with the same two conditions on its sockets: it needs no
+  network to work.
+
+The report is JSON on stdout. The exit status is 0 when both hold, 1 when
+either does not, and 2 on a machine that cannot make the namespace, or 1 there
+with `--require-namespace`, which `make zero-egress` passes.
+
+The scripted run covers the kernel's own process while it starts and runs. It
+runs no agent code and holds no inference engine, and a process the kernel
+starts is not looked at. The sandbox gives agent code no network
+(`docs/SANDBOX.md`).
+
+## Installing with no network
+
+`make offline-kit` builds, on a connected machine, one medium that installs the
+kernel on a machine with no network: the kernel wheel, its locked dependencies
+as wheels, checksums and, for a signed release, the signature. The target
+installs with `pip install --no-index --require-hashes`. The procedure, what
+each step authenticates and what the target needs to match are in
+`docs/OFFLINE_INSTALL.md`.
+
 ## What it does not cover
 
-Other processes on the host, the inference engine's own network traffic (an
-Ollama that fetches models by itself), and anything the application does
-outside this library.
+Other processes on the host, which can reach an inference engine directly
+(only sandboxed code is held to the gateway), the inference engine's own
+network traffic (an Ollama that fetches models by itself), and anything the
+application does outside this library.
 
 ## Upgrading
 

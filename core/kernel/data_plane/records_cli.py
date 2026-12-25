@@ -16,7 +16,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from . import append_audit
+from . import append_audit, fips
 from .keys import KeyProviderError
 from .keys_cli import MigrationError, describe_os_error, read_passphrase, sovereign_dir
 from .operator_auth import (
@@ -260,6 +260,7 @@ def cli(
     args = parser.parse_args(argv)
     store = sovereign_dir(env, args.data_dir)
     try:
+        fips.require(env)
         if args.command == "sign":
             lines = sign(store, env, Path(args.file), args.meaning, args.pin_file)
             ok = True

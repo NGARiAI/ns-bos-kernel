@@ -2,12 +2,15 @@
 blocklist is a guard against accidents that code can walk round, so these
 tests walk round it and check that the boundary still holds."""
 
+import errno
+import json
 import os
 import platform
 import shutil
 from pathlib import Path
 
 import pytest
+from fallback_room import need_fallback_room
 
 from core.kernel.sandbox import bwrap
 
@@ -346,6 +349,7 @@ def test_a_timed_out_run_is_not_left_running(path, monkeypatch):
 
 
 def test_the_fallback_timeout_kills_what_the_agent_started(fallback, tmp_path):
+    need_fallback_room(8)
     import time
 
     # A child and a grandchild that each leave the process group, then write
@@ -456,12 +460,51 @@ def test_the_fallback_gets_the_same_limits(fallback):
     ]  # fmt: skip
 
 
-def test_a_lower_hard_limit_already_in_force_is_kept():
-    # Inside the sandbox a hard limit cannot be raised: asking for more than
-    # is allowed would stop the run instead of bounding it.
+def _host_root() -> bool:
+    """Whether this process is root of the host, not root mapped into a user
+    namespace of its own (whose map is not the identity map)."""
+    if os.geteuid() != 0:
+        return False
+    try:
+        with open("/proc/self/uid_map") as f:
+            return f.readline().split() == ["0", "0", "4294967295"]
+    except OSError:
+        return False
+
+
+def _run_driver(driver: str):
     import subprocess
     import sys
 
+    return subprocess.run([sys.executable, "-c", driver], cwd=Path(__file__).parent.parent,
+                          capture_output=True, text=True, timeout=60, check=False)  # fmt: skip
+
+
+def test_a_lower_hard_open_files_limit_already_in_force_is_kept():
+    # Inside the sandbox a hard limit cannot be raised: asking for more than
+    # is allowed would stop the run instead of bounding it.
+    if not bwrap.probe_bwrap()["ok"]:
+        pytest.skip("bubblewrap cannot run here")
+    limit = bwrap.MAX_OPEN_FILES // 2
+    driver = (
+        "import resource\n"
+        f"resource.setrlimit(resource.RLIMIT_NOFILE, ({limit}, {limit}))\n"
+        "from core.kernel.sandbox.bwrap import BwrapSandbox\n"
+        "r = BwrapSandbox(require_bwrap=True).execute_python(\n"
+        "    'import resource; print(resource.getrlimit(resource.RLIMIT_NOFILE))')\n"
+        "print(r.stdout.strip(), r.exit_code)\n"
+    )
+    run = _run_driver(driver)
+    assert run.stdout.strip() == f"({limit}, {limit}) 0", run.stdout + run.stderr
+
+
+@pytest.mark.skipif(
+    not _host_root(),
+    reason="RLIMIT_NPROC counts tasks the test cannot see from its PID namespace",
+)
+def test_a_lower_hard_process_limit_already_in_force_is_kept():
+    # The kernel does not apply RLIMIT_NPROC to root, so a low limit leaves
+    # room for the run.
     if not bwrap.probe_bwrap()["ok"]:
         pytest.skip("bubblewrap cannot run here")
     driver = (
@@ -490,8 +533,7 @@ def test_a_lower_hard_limit_already_in_force_is_kept():
         "    else:\n"
         "        print(r.stdout.strip(), r.exit_code, limit)\n"
     )
-    run = subprocess.run([sys.executable, "-c", driver], cwd=Path(__file__).parent.parent,
-                         capture_output=True, text=True, timeout=60, check=False)  # fmt: skip
+    run = _run_driver(driver)
     if run.stdout.strip().startswith("SKIP"):
         pytest.skip(run.stdout.strip())
     limit = run.stdout.split()[-1]
@@ -521,7 +563,148 @@ def test_the_sandbox_root_is_read_only_and_the_sized_mounts_are_not(sandbox):
     ], result.to_dict()  # fmt: skip
 
 
+# -- /proc, where nobody is the kernel's own user --------------------------------------
+
+KERNEL_SETTINGS = (
+    "/proc/sys/kernel/core_pattern",
+    "/proc/sys/kernel/modprobe",
+    "/proc/sys/kernel/sysrq",
+    "/proc/sys/vm/swappiness",
+    "/proc/sys/net/ipv4/ip_forward",
+    "/proc/irq/default_smp_affinity",
+    "/proc/sysrq-trigger",
+    "/proc/self/uid_map",
+    "/proc/self/oom_score_adj",
+)
+
+
+@pytest.mark.parametrize("level", ["restricted", "allowlist", ""])
+def test_agent_code_cannot_write_a_kernel_setting(sandbox, level):
+    # /proc/sys asks who owns a file. When the kernel runs as root, nobody in
+    # the sandbox is that owner; the run's own host name is the one setting
+    # that is safe to try, being its namespace's own.
+    code = (
+        "import os, json\n"
+        "out = {'before': os.uname().nodename, 'opened': []}\n"
+        "try:\n"
+        "    fd = os.open('/proc/sys/kernel/hostname', os.O_WRONLY)\n"
+        "    os.write(fd, b'changed-by-agent-code')\n"
+        "    os.close(fd)\n"
+        "except OSError as e:\n"
+        "    out['errno'] = e.errno\n"
+        "out['after'] = os.uname().nodename\n"
+        f"for path in {KERNEL_SETTINGS!r}:\n"
+        "    try:\n"
+        "        os.close(os.open(path, os.O_WRONLY))\n"
+        "        out['opened'].append(path)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "print(json.dumps(out))\n"
+    )
+    result = sandbox.execute_python(code, seccomp_level=level)
+    assert (result.exit_code, result.error) == (0, ""), result.to_dict()
+    # Run by root of the host, the files of /proc/sys belong to the run's
+    # user, so the read-only mount is what refuses the write (EROFS). Run by
+    # any other user they belong to root, who is no one in the run, so the
+    # owner check refuses it first (EACCES); there it is the /proc/self
+    # entries of KERNEL_SETTINGS, owned by the run's user, that the read-only
+    # mount refuses.
+    refused = errno.EROFS if _host_root() else errno.EACCES
+    assert json.loads(result.stdout) == {
+        "before": "sandbox", "after": "sandbox", "opened": [], "errno": refused,
+    }  # fmt: skip
+
+
+def test_proc_is_mounted_read_only_whoever_runs_the_kernel(sandbox):
+    code = (
+        "import os\n"
+        "fd = os.open('/proc/self/mountinfo', os.O_RDONLY)\n"
+        "for line in os.read(fd, 100000).decode().splitlines():\n"
+        "    fields = line.split()\n"
+        "    if fields[4] == '/proc':\n"
+        "        print(fields[5].split(',')[0])\n"
+    )
+    assert sandbox.execute_python(code).stdout.split() == ["ro"]
+
+
+def test_the_kernels_internal_files_are_not_readable(sandbox):
+    code = (
+        "import os\n"
+        f"for path in {bwrap.PROC_MASKED!r}:\n"
+        "    try:\n"
+        "        fd = os.open(path, os.O_RDONLY)\n"
+        "        print(path, 'read', len(os.read(fd, 100)))\n"
+        "    except OSError as e:\n"
+        "        print(path, 'refused')\n"
+    )
+    lines = sandbox.execute_python(code).stdout.splitlines()
+    assert len(lines) == len(bwrap.PROC_MASKED) >= 10
+    assert all(line.endswith((" refused", " read 0")) for line in lines), lines
+    # At least the ones every kernel has are there to be covered.
+    assert {"/proc/keys", "/proc/kallsyms"} <= {
+        p for p in bwrap.PROC_MASKED if os.path.exists(p)
+    }
+
+
+def test_a_run_still_reads_what_it_needs_from_proc(sandbox):
+    code = (
+        "import os, threading\n"
+        "t = threading.Thread(target=lambda: None, name='worker'); t.start(); t.join()\n"
+        "fd = os.open('/proc/self/status', os.O_RDONLY)\n"
+        "print(os.read(fd, 5).decode(), os.readlink('/proc/self/exe') != '',\n"
+        "      sorted(os.listdir('/proc/self/fd'))[:3], os.cpu_count() >= 1,\n"
+        "      os.path.exists('/proc/sys/kernel/ngroups_max'))\n"
+        "os.write(os.open('/proc/self/fd/1', os.O_WRONLY), b'through /proc/self/fd\\n')\n"
+    )
+    result = sandbox.execute_python(code)
+    assert result.stdout.splitlines() == [
+        "through /proc/self/fd", "Name: True ['0', '1', '2'] True True",
+    ], result.to_dict()  # fmt: skip
+
+
+def test_proc_is_covered_and_then_made_read_only(monkeypatch):
+    present = {"/proc/keys", "/proc/kallsyms"}
+    monkeypatch.setattr(bwrap.os.path, "exists", lambda path: path in present)
+    assert bwrap._proc_masks() == [
+        "--ro-bind", "/dev/null", "/proc/kallsyms", "--ro-bind", "/dev/null", "/proc/keys",
+    ]  # fmt: skip
+    args = bwrap._build_bwrap_args()
+    start = args.index("--proc")
+    assert args[start : start + 10] == [
+        "--proc", "/proc", *bwrap._proc_masks(), "--remount-ro", "/proc",
+    ]  # fmt: skip
+
+
 # -- memory outside the address space limit --------------------------------------------
+
+
+@pytest.mark.parametrize("level", ["restricted", "strict"])
+def test_memory_cannot_be_held_through_system_v_ipc(sandbox, level):
+    # A shared memory segment's pages stay when it is unmapped, outside the
+    # address space limit, as a memfd's would; queues and semaphores hold
+    # kernel memory the same way.
+    code = (
+        "import importlib\n"
+        "ct = importlib.import_module('ctypes')\n"
+        "libc = ct.CDLL(None, use_errno=True)\n"
+        "libc.shmat.restype = ct.c_void_p\n"
+        "for name, call in (\n"
+        "    ('shmget', lambda: libc.shmget(0, 1 << 20, 0o1600)),\n"
+        "    ('shmat', lambda: libc.shmat(0, None, 0) in (None, ct.c_void_p(-1).value) and -1),\n"
+        "    ('shmctl', lambda: libc.shmctl(0, 0, None)),\n"
+        "    ('msgget', lambda: libc.msgget(0, 0o1600)),\n"
+        "    ('semget', lambda: libc.semget(0, 1, 0o1600)),\n"
+        "):\n"
+        "    ct.set_errno(0)\n"
+        "    print(name, call(), ct.get_errno())\n"
+        "fd = importlib.import_module('os').open('/proc/sysvipc/shm', 0)\n"
+        "print(len(importlib.import_module('os').read(fd, 65536).splitlines()))\n"
+    )
+    result = sandbox.execute_python(code, seccomp_level=level, timeout=10)
+    assert result.stdout.splitlines() == [
+        "shmget -1 1", "shmat -1 1", "shmctl -1 1", "msgget -1 1", "semget -1 1",
+        "1",  # the header line alone: no segment exists
+    ], result.to_dict()  # fmt: skip
 
 
 def test_memory_cannot_be_held_through_a_memfd(sandbox):
@@ -558,6 +741,7 @@ def test_open_files_are_bounded(sandbox):
 
 
 def test_a_double_fork_does_not_outlive_a_fallback_timeout(fallback, tmp_path):
+    need_fallback_room(8)
     # A grandchild whose parent exits belongs to init at once, so the tree
     # read from /proc does not reach it; its session still leads back.
     import time
@@ -765,3 +949,102 @@ def test_one_pid_that_cannot_be_killed_does_not_spare_the_rest(tmp_path, monkeyp
                 os.kill(int(pids.read_text()), signal.SIGKILL)  # started by this test
             except ProcessLookupError:
                 pass
+
+
+# -- the kill of a timed-out run when the system refuses or the process is gone ---------
+
+
+def test_a_process_gone_before_the_pidfd_signal_is_not_signalled_again(monkeypatch):
+    import signal
+    import subprocess
+
+    other = subprocess.Popen(["sleep", "30"])
+    try:
+        started = int(bwrap._stat_fields(other.pid)[19])
+
+        def gone(fd, sig, *args):
+            raise ProcessLookupError
+
+        sent = []
+        monkeypatch.setattr(signal, "pidfd_send_signal", gone)
+        monkeypatch.setattr(bwrap.os, "kill", lambda pid, sig: sent.append(pid))
+        bwrap._kill(other.pid, started)
+        assert sent == []
+        assert _alive(other.pid)
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_a_run_gone_before_its_kill_is_passed_over_without_a_log(monkeypatch, caplog):
+    import subprocess
+
+    def gone(pid, sig):
+        raise ProcessLookupError
+
+    proc = subprocess.Popen(["sleep", "30"])
+    try:
+        monkeypatch.setattr(bwrap, "_descendants", lambda pid: {})
+        monkeypatch.setattr(bwrap.os, "kill", gone)
+        with caplog.at_level("ERROR"):
+            bwrap._kill_tree(proc)
+        assert caplog.text == ""
+    finally:
+        monkeypatch.undo()
+        proc.kill()
+        proc.wait()
+
+
+def test_a_run_whose_kill_is_refused_is_logged_and_killed_by_the_second_round(
+    tmp_path, monkeypatch, caplog
+):
+    import errno
+    import subprocess
+    import sys
+
+    real_kill, calls = os.kill, []
+    pid_file = tmp_path / "pid"
+
+    def refused_once(pid, sig):
+        if pid_file.exists() and pid == int(pid_file.read_text()):
+            calls.append(pid)
+            if len(calls) == 1:
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+        return real_kill(pid, sig)
+
+    code = (
+        "import os, time\n"
+        f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+        "time.sleep(60)\n"
+    )
+    monkeypatch.setattr(bwrap.os, "kill", refused_once)
+    with caplog.at_level("ERROR"), pytest.raises(subprocess.TimeoutExpired):
+        bwrap._run_capped(
+            [sys.executable, "-c", code], timeout=2, env={}, cwd=str(tmp_path),
+            max_output=1000, new_session=True,
+        )  # fmt: skip
+    pid = int(pid_file.read_text())
+    assert len(calls) == 2
+    assert (
+        f"Cannot kill a timed-out run (pid {pid}): "
+        "[Errno 1] Operation not permitted" in caplog.text
+    )
+    assert not _alive(pid)
+
+
+def test_input_that_the_pipe_does_not_take_yet_is_sent_again(monkeypatch):
+    real_write, refused = os.write, []
+
+    def busy_once(fd, data):
+        if not refused:
+            refused.append(fd)
+            raise BlockingIOError
+        return real_write(fd, data)
+
+    monkeypatch.setattr(bwrap.os, "write", busy_once)
+    code, out, err = bwrap._run_piped(
+        ["cat"], data=b"the whole input", timeout=10, env={}, cwd="/",
+        max_stdout=1000,
+    )  # fmt: skip
+    assert (code, out, err) == (0, b"the whole input", b"")
+    assert len(refused) == 1

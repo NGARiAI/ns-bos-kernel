@@ -40,9 +40,9 @@ READERS = {
 EXPECTED = {
     "full check": None,
     "resumed check": True,
-    "anchor": 3,  # key_provider, store_encrypted, and the delete being written
+    "anchor": 4,  # key_provider, the marker, store_encrypted, and the delete being written
     "recent entries": "delete",
-    "entry count": 3,
+    "entry count": 4,
 }
 
 

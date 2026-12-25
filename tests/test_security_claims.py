@@ -37,7 +37,8 @@ DOC = " ".join((ROOT / "SECURITY.md").read_text().split())
 # The claims the tests below check, as the page words them.
 CLAIMS = [
     "No external telemetry",
-    "encrypted at rest (AES-128-CBC + HMAC-SHA256 via Fernet)",
+    "with Fernet (AES-128-CBC + HMAC-SHA256) under one master key",
+    "with AES-256-GCM under the records keys of a store with a keystore",
     "Keyed, hash-chained audit logging",
     "Role-based access control for operators",
     "interface counters measured from `/proc/net/dev`",
@@ -50,7 +51,8 @@ CLAIMS = [
     "each entry holds the SHA-256 of the previous one",
     "PII redaction by pattern",
     "kept 21 years by default",
-    "The kernel listens on no network port",
+    "The kernel's process listens on no network port",
+    "The API service, off by default, listens on a Unix socket in an owner-only directory",
     "No external DNS resolution in air-gap mode",
     "SBOM generated at build time (SPDX 2.3)",
     "gitleaks pre-commit hook",
@@ -74,7 +76,7 @@ def test_external_telemetry_flag_is_switched_off(tmp_path):
 
 
 def test_only_the_inference_clients_import_an_http_library():
-    importers = set()
+    importers = {}
     for path in SOURCES:
         for node in ast.walk(ast.parse(path.read_text())):
             names = []
@@ -82,13 +84,26 @@ def test_only_the_inference_clients_import_an_http_library():
                 names = [a.name for a in node.names]
             elif isinstance(node, ast.ImportFrom) and node.module:
                 names = [node.module]
-            if any(
-                n.split(".")[0]
-                in ("requests", "urllib", "http", "socket", "httpx", "aiohttp")
-                for n in names
-            ):
-                importers.add(str(path.relative_to(KERNEL)))
-    assert importers == {"inference/__init__.py"}
+            for name in names:
+                root = name.split(".")[0]
+                if root in ("requests", "urllib", "http", "socket", "httpx", "aiohttp"):
+                    importers.setdefault(str(path.relative_to(KERNEL)), set()).add(root)
+    # The API service and its client import `socket` and no HTTP library:
+    # they make Unix sockets only (test_the_kernel_offers_no_network_service).
+    assert importers.pop("api_service.py") == {"socket"}
+    assert importers.pop("api_client.py") == {"socket"}
+    # The console's socket is the same: a Unix socket and no HTTP library.
+    assert importers.pop("console_api.py") == {"socket"}
+    # The gateway service imports `socket` and no HTTP library: its parser is
+    # in gateway/http.py, which imports none (tests/test_gateway_service.py).
+    assert importers.pop("gateway/service.py") == {"socket"}
+    # The launcher makes socket pairs for the runs it serves and listens on
+    # nothing; the client that runs in the sandbox imports no socket module.
+    assert importers.pop("gateway/launch.py") == {"socket"}
+    # The audit export connects to a Unix socket or a loopback address only
+    # (tests/test_audit_export.py).
+    assert importers.pop("data_plane/export.py") == {"socket"}
+    assert set(importers) == {"inference/__init__.py"}
 
 
 def test_data_at_rest_is_a_fernet_token(tmp_path):
@@ -98,6 +113,30 @@ def test_data_at_rest_is_a_fernet_token(tmp_path):
     assert b"sovereign-plaintext" not in raw
     assert raw.startswith(b"gAAAAA")  # Fernet version byte 0x80, base64
     assert plane.fernet.decrypt(raw)
+
+
+def test_data_at_rest_in_a_store_with_a_keystore_is_aes_256_gcm(tmp_path, monkeypatch):
+    from core.kernel.data_plane import passphrase, record_cipher
+
+    monkeypatch.setattr(passphrase, "ITERATIONS", passphrase.MIN_ITERATIONS)
+    secret = tmp_path / "store.pass"
+    secret.write_bytes(b"a store passphrase\n")
+    secret.chmod(0o600)
+    monkeypatch.setenv("NGARI_KEY_PROVIDER", "passphrase")
+    monkeypatch.setenv("NGARI_PASSPHRASE_FILE", str(secret))
+    plane = SovereignDataPlane(data_dir=str(tmp_path / "sovereign"))
+    path = Path(plane.store_encrypted("note", {"secret": "sovereign-plaintext"}))
+    raw = path.read_bytes()
+    assert b"sovereign-plaintext" not in raw
+    assert raw.startswith(record_cipher.MAGIC)
+    assert (
+        record_cipher.key_id_of(raw)
+        == plane.key_provider.open_keystore().active("records").id
+    )
+    assert plane.retrieve_decrypted("note") == {"secret": "sovereign-plaintext"}
+    # Bound to its name: the same bytes under another name do not open.
+    (path.parent / "other.enc").write_bytes(raw)
+    assert plane.retrieve_decrypted("other") is None
 
 
 def test_each_audit_entry_holds_the_previous_hash(tmp_path):
@@ -277,7 +316,10 @@ def test_a_remote_inference_url_is_refused(monkeypatch):
     assert calls == []
 
 
-def test_the_manager_never_loads_or_pulls_a_model(monkeypatch):
+def test_the_manager_never_loads_or_pulls_a_model(monkeypatch, tmp_path):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
     from core.kernel import inference
 
     posted = []
@@ -295,6 +337,23 @@ def test_the_manager_never_loads_or_pulls_a_model(monkeypatch):
         inference.requests, "delete", lambda url, **k: posted.append(url)
     )
     inference.InferenceEngineManager()
+    assert posted == []
+    # Checking a model against a signed manifest is a read: a refused model
+    # sends nothing to the engine.
+    monkeypatch.setenv("NGARI_DATA_DIR", str(tmp_path))
+    models = tmp_path / "sovereign" / "models"
+    models.mkdir(parents=True)
+    key = ec.generate_private_key(ec.SECP256R1())
+    (models / "signer.pem").write_bytes(
+        key.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+    manager = inference.InferenceEngineManager()
+    assert manager.get_status()["model_signing"]["enforced"] is True
+    with pytest.raises(RuntimeError, match="model manifest"):
+        manager.generate("m:latest", "hi")
     assert posted == []
 
 
@@ -338,15 +397,152 @@ def test_data_retention(tmp_path):
 
 
 def test_the_kernel_offers_no_network_service():
-    # No listening socket, so no CORS policy, API tokens or peer discovery.
+    # No socket that listens on a network, so no CORS policy, API tokens or
+    # peer discovery.
     assert not re.search(
         r"cors|Access-Control-Allow-Origin|def (verify|issue|create)_token|mdns|zeroconf",
         _source(), re.IGNORECASE,
     )  # fmt: skip
+    service = KERNEL / "api_service.py"
+    console = KERNEL / "console_api.py"
+    gateway = KERNEL / "gateway" / "service.py"
+    listeners = []
     for path in SOURCES:
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                assert node.func.attr not in ("listen", "serve_forever"), path
+                assert node.func.attr != "serve_forever", path
+                if node.func.attr == "listen":
+                    listeners.append(path)
+    # No socket of the kernel's process listens on a network. The listeners
+    # are the API service, the console's socket and the gateway service, each
+    # off unless asked for; every socket they and the API client make is a Unix
+    # socket. The launcher makes socket pairs for runs and listens on nothing.
+    assert listeners == [service, console, gateway]
+    launch = (KERNEL / "gateway" / "launch.py").read_text()
+    assert not re.search(r"\.listen\(|\.bind\(|AF_INET|create_server|accept\(", launch)
+    made = [
+        ast.unparse(node.func)
+        for node in ast.walk(ast.parse(launch))
+        if isinstance(node, ast.Call) and ast.unparse(node.func).startswith("socket.")
+    ]
+    assert sorted(set(made)) == ["socket.socket", "socket.socketpair"]
+    for path in (service, KERNEL / "api_client.py", console, gateway):
+        text = path.read_text()
+        made = [
+            node
+            for node in ast.walk(ast.parse(text))
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == "socket.socket"
+        ]
+        assert made, path
+        for node in made:
+            assert ast.unparse(node.args[0]) == "socket.AF_UNIX", path
+        # The gateway speaks HTTP over its Unix socket: its parser is a module
+        # of its own and it imports no HTTP library.
+        assert not re.search(
+            r"AF_(?!UNIX)|create_server|create_connection|socketserver|fromfd|"
+            r"socketpair|asyncio" + ("" if path == gateway else r"|http"),
+            text,
+        ), path
+
+
+def _network_sockets(pid: int) -> list[str]:
+    """The TCP sockets in LISTEN and the UDP sockets the process holds, as
+    the lines /proc gives for them."""
+    import os
+
+    inodes = set()
+    for fd in Path(f"/proc/{pid}/fd").iterdir():
+        try:
+            target = os.readlink(fd)
+        except OSError:
+            continue  # closed meanwhile
+        if target.startswith("socket:["):
+            inodes.add(target[len("socket:[") : -1])
+    found = []
+    for table in ("tcp", "tcp6", "udp", "udp6"):
+        lines = Path(f"/proc/{pid}/net/{table}").read_text().splitlines()[1:]
+        for line in lines:
+            fields = line.split()
+            if fields[9] not in inodes:
+                continue
+            listening = table.startswith("udp") or fields[3] == "0A"
+            if listening or not _on_this_machine(fields[2].split(":")[0]):
+                found.append(f"{table}: {line.strip()}")
+    return found
+
+
+def _on_this_machine(remote_hex: str) -> bool:
+    """Whether a remote address as /proc/net gives it is loopback or unset.
+    Each 32-bit word is printed as the host's integer of bytes in network
+    order: 8 hex digits for IPv4, four words for IPv6."""
+    import ipaddress
+    import sys
+
+    words = [int(remote_hex[i : i + 8], 16) for i in range(0, len(remote_hex), 8)]
+    raw = b"".join(word.to_bytes(4, sys.byteorder) for word in words)
+    address = ipaddress.ip_address(raw)
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return address.is_loopback or address.is_unspecified
+
+
+@pytest.mark.parametrize("api_service", [False, True])
+def test_a_running_kernel_holds_no_tcp_listener_or_udp_socket_and_none_off_the_machine(
+    tmp_path, api_service
+):
+    import os
+    import queue
+    import signal
+    import subprocess
+    import sys
+    import threading
+    import time
+
+    from core import kernel as kernel_mod
+
+    env = {**os.environ, "NGARI_DATA_DIR": str(tmp_path), "PYTHONUNBUFFERED": "1"}
+    env.pop("NGARI_API_SERVICE", None)
+    if api_service:
+        # With the API service on, the kernel listens on a Unix socket only.
+        env["NGARI_API_SERVICE"] = "1"
+        started = "API service: on, 1 uid(s) in its policy"
+    else:
+        started = f"{kernel_mod.KERNEL_FULL_NAME} v{kernel_mod.VERSION} started"
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "core.kernel"], cwd=ROOT, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )  # fmt: skip
+    lines = queue.Queue()
+    threading.Thread(
+        target=lambda: [lines.put(line) for line in proc.stdout], daemon=True
+    ).start()
+    seen, found, looks, served = [], [], 0, 0
+    try:
+        deadline = time.monotonic() + 60
+        while not any(line.rstrip().endswith(started) for line in seen):
+            seen.append(lines.get(timeout=max(0.1, deadline - time.monotonic())))
+        # Look while its agents register and its loop runs, and while it
+        # serves calls when the service is on.
+        until = time.monotonic() + 3
+        while time.monotonic() < until and proc.poll() is None:
+            if api_service:
+                from core.kernel.api_client import ApiClient, socket_path
+
+                status = ApiClient(socket_path(tmp_path)).get_status()
+                served += status["kernel"]["status"] == "running"
+            found += _network_sockets(proc.pid)
+            looks += 1
+            time.sleep(0.2)
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    assert looks >= 5, "".join(seen)
+    assert served == (looks if api_service else 0)
+    assert sorted(set(found)) == []
 
 
 def test_air_gap_blocks_dns(monkeypatch):

@@ -12,16 +12,18 @@ records in place of the card's fingerprint.
 """
 
 import ctypes.util
+import fcntl
 import hashlib
 import json
 import os
 import re
-import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
+import threading
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from cryptography import x509
@@ -30,6 +32,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.x509.oid import NameOID
 
+from . import rng
 from .keys import KeyProviderError
 from .redact import redact
 
@@ -43,12 +46,33 @@ CHALLENGE_LABEL = b"ngari-operator-auth-v1"
 # for a signature on a record, or the other way round.
 ESIGN_LABEL = b"ngari-esignature-v1"
 MANIFEST_LABEL = b"ngari-agent-manifest-v1"  # an agent manifest (agent_manifest.py)
+SUSPENSION_LABEL = b"ngari-agent-suspension-v1"  # suspending or resuming an agent
+APPROVAL_LABEL = b"ngari-agent-approval-v1"  # approving or denying a request
+CHANGE_LABEL = b"ngari-change-signature-v1"  # a change request (changes.py)
+CONFIRM_LABEL = b"ngari-change-confirm-v1"  # the confirm of a pending change
+PROOF_LABEL = b"ngari-card-proof-v1"  # the card's proof kept in a card check entry
+PINNING_LABEL = (
+    b"ngari-operator-pinning-v1"  # an admin's part in a pin or an admin grant
+)
+RECORD_SUFFIX = ".pinning"  # <user>.pinning.json holds the two admins' signatures
 CARD_CHECK = "keys card-check"  # the command a card-check signature is bound to
 TIMEOUT = 60.0  # a card reader can be slow, and the user may be typing
 _PIN_VAR = "NGARI_CARD_PIN"
 PCSC_SOCKET = "/run/pcscd/pcscd.comm"  # pcsc-lite's default
 PCSCD_PATHS = ("/usr/sbin/pcscd",)  # where Debian and Ubuntu install it
 IDENTITY_VERSION = 1
+# A whole number of days, 1 or more: an operator who has not used their card,
+# been pinned or been reactivated for longer is refused. Unset, nobody is.
+IDLE_ENV = "NGARI_OPERATOR_IDLE_DAYS"
+# Audit actions that show an operator in use: the actor's card and PIN were
+# accepted, or an administrator vouched for the operator the entry names.
+_USED_CARD = (
+    "esignature",
+    "agent_sponsored",
+    "change_signed",
+    "change_confirm_signed",
+)
+_VOUCHED_FOR = ("operator_pinned", "operator_reactivated")
 NAME_MAX = 128  # characters in a printed name
 # A user id is a file name in operators/ and an audit actor: no path
 # characters, no leading dot or dash.
@@ -71,6 +95,165 @@ class OperatorAuthError(KeyProviderError):
         self.fingerprint = fingerprint
 
 
+def idle_days(environ) -> int | None:
+    """The idle limit in days, or None when NGARI_OPERATOR_IDLE_DAYS is unset.
+    Anything but a whole number of 1 or more raises: a limit that cannot be
+    read must not turn into no limit."""
+    raw = (environ.get(IDLE_ENV) or "").strip()
+    if not raw:
+        return None
+    if not (raw.isascii() and raw.isdigit()) or int(raw) < 1:
+        raise OperatorAuthError(
+            f"{IDLE_ENV} must be a whole number of days, 1 or more, got {raw[:32]!r}",
+            "idle setting",
+        )
+    return int(raw)
+
+
+# What last_seen has read of each log: where it stopped, the file it read, the
+# last line it consumed (to know the file only grew) and what it found.
+_SEEN: dict[str, dict] = {}
+_SEEN_LOCK = threading.Lock()
+
+
+def _seen_in(seen: dict, line: bytes) -> None:
+    """Take what one log line says of an operator into seen."""
+    try:
+        entry = json.loads(line)
+        action, details = entry["action"], entry["details"]
+        if (
+            action == "operator_auth"
+            and details.get("ok") is True
+            or action in _USED_CARD
+        ):
+            who = entry["actor"]
+        elif action in _VOUCHED_FOR:
+            who = entry["resource"]
+        else:
+            return
+        when = datetime.fromisoformat(entry["timestamp"])
+        if when.tzinfo is None or not isinstance(who, str):
+            return
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return  # not an entry this reads; `audit verify` reports it
+    if who not in seen or when > seen[who]:
+        seen[who] = when
+
+
+# How many calls of last_seen go by before the whole of what was read is hashed
+# again and compared with what it was.
+SEEN_RECHECK_PASSES = 16
+
+
+def _prefix_digest(f, length: int) -> bytes:
+    """The SHA-256 of the first length bytes of the open file, or b"" when the
+    file is shorter."""
+    f.seek(0)
+    h = hashlib.sha256()
+    left = length
+    while left > 0:
+        chunk = f.read(min(left, 1 << 20))
+        if not chunk:
+            return b""
+        h.update(chunk)
+        left -= len(chunk)
+    return h.digest()
+
+
+def last_seen(store: Path) -> dict[str, datetime]:
+    """When each operator was last seen, by user id (or certificate
+    fingerprint for one with no name), read from the audit log in store: a
+    card check that passed, a signature, a sponsorship, or an administrator
+    pinning or reactivating them. Entries are taken as they are read; the
+    log is checked by `audit verify`, not here. A log that only grew since the
+    last call is read from where that call stopped; one that is another file,
+    or whose last line read changed, or (every SEEN_RECHECK_PASSES calls) whose
+    bytes read before have changed anywhere, is read again from the start."""
+    log = Path(store) / "audit" / "sovereign_audit.log"
+    if not log.exists():
+        return {}
+    with _SEEN_LOCK:
+        f = open(log, "rb")  # noqa: SIM115 - closed below
+        try:
+            # The shared lock is held only to see how far the log reaches. Every
+            # read after is through this descriptor and stops there: the log is
+            # append-only, so no append waits for the check of what was read
+            # before or for the parse of the lines added.
+            fcntl.flock(f, fcntl.LOCK_SH)
+            try:
+                status = os.fstat(f.fileno())
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+            return _last_seen_to(f, log, status)
+        finally:
+            f.close()
+
+
+def _last_seen_to(f, log: Path, status) -> dict[str, datetime]:
+    """last_seen over the open log f up to status.st_size bytes."""
+    end = status.st_size
+    held = _SEEN.get(str(log))
+    offset, seen = 0, {}
+    tail_start, tail_digest = 0, b""
+    passes, prefix = 0, hashlib.sha256()
+    if (
+        held
+        and (held["ino"], held["dev"]) == (status.st_ino, status.st_dev)
+        and held["offset"] <= end
+    ):
+        f.seek(held["tail_start"])
+        last = f.read(held["offset"] - held["tail_start"])
+        passes = held["passes"] + 1
+        checked = hashlib.sha256(last).digest() == held["tail_digest"]
+        if checked and passes >= SEEN_RECHECK_PASSES:
+            checked = _prefix_digest(f, held["offset"]) == held["prefix"].digest()
+            passes = 0
+        if checked:
+            offset, seen = held["offset"], dict(held["seen"])
+            tail_start, tail_digest = held["tail_start"], held["tail_digest"]
+            prefix = held["prefix"].copy()
+        else:
+            passes = 0
+    f.seek(offset)
+    partial = None
+    while offset < end:
+        line = f.readline(end - offset)
+        if not line:
+            break
+        if not line.endswith(b"\n"):
+            partial = line
+            break
+        _seen_in(seen, line)
+        tail_start, offset = offset, offset + len(line)
+        tail_digest = hashlib.sha256(line).digest()
+        prefix.update(line)
+    _SEEN[str(log)] = {
+        "ino": status.st_ino, "dev": status.st_dev, "offset": offset,
+        "tail_start": tail_start, "tail_digest": tail_digest, "seen": dict(seen),
+        "passes": passes, "prefix": prefix,
+    }  # fmt: skip
+    if partial is not None:
+        _seen_in(seen, partial)
+    return seen
+
+
+def idle_problem(store: Path, who: str, limit: int | None, now=None) -> str | None:
+    """Why the operator who is refused as idle, or None: with a limit, one
+    last seen more than that many days ago, or never."""
+    if limit is None:
+        return None
+    seen = last_seen(store).get(who)
+    now = now or datetime.now(timezone.utc)
+    if seen is not None and now - seen <= timedelta(days=limit):
+        return None
+    last = f"was last seen on {seen:%Y-%m-%d}" if seen else "has no record of use"
+    return (
+        f"{who} {last}, and an operator not seen for {limit} days is disabled "
+        f"({IDLE_ENV}). An administrator reactivates them with "
+        f"`keys reactivate --user {who}`"
+    )
+
+
 def default_module() -> str:
     for path in _MODULE_CANDIDATES:
         if Path(path).exists():
@@ -78,12 +261,53 @@ def default_module() -> str:
     return _MODULE_CANDIDATES[0]
 
 
+def plainly_absent(path) -> bool:
+    """True only when nothing is at path and the nearest name above it that
+    exists is a directory. A link to nothing (a volume not mounted), a file
+    where a directory belongs, and any error looking are not an absence."""
+    path = Path(path)
+    try:
+        os.lstat(path)
+        return False
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    for parent in path.parents:
+        try:
+            return stat.S_ISDIR(os.stat(parent).st_mode)
+        except FileNotFoundError:
+            try:
+                os.lstat(parent)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            return False  # a link to nothing
+        except OSError:
+            return False
+    return False
+
+
+def _listing(operators_dir: Path) -> list[Path]:
+    """The names in operators_dir, sorted; none when it is plainly not there.
+    A directory that cannot be listed raises OSError."""
+    if plainly_absent(operators_dir):
+        return []
+    return sorted(operators_dir.iterdir())
+
+
 def load_pinned(operators_dir: Path) -> dict[str, x509.Certificate]:
     """Pinned certificates by SHA-256 fingerprint (hex). PEM or DER files."""
     pinned = {}
-    if not operators_dir.is_dir():
-        return pinned
-    for path in sorted(operators_dir.iterdir()):
+    try:
+        names = _listing(operators_dir)
+    except OSError as exc:
+        raise OperatorAuthError(
+            f"{operators_dir} cannot be listed ({exc.strerror})",
+            "bad pinned certificate",
+        ) from None
+    for path in names:
         if path.suffix.lower() not in (".pem", ".crt", ".cer", ".der"):
             continue
         data = path.read_bytes()
@@ -112,6 +336,10 @@ def user_id_problem(user) -> str | None:
     if redact(user) != user:
         return (
             "the user id looks like personal data and would be masked in the audit log"
+        )
+    if user.endswith(RECORD_SUFFIX):
+        return (
+            f"a user id cannot end in {RECORD_SUFFIX}: that name holds a pinning record"
         )
     return None
 
@@ -192,13 +420,19 @@ def load_identities(operators_dir: Path) -> dict[str, dict]:
     so the gate fails closed rather than record a card without its name. A
     file whose certificate is not pinned names nobody who can pass."""
     identities: dict[str, dict] = {}
-    if not operators_dir.is_dir():
-        return identities
-    for path in sorted(operators_dir.iterdir()):
+    try:
+        names = _listing(operators_dir)
+    except OSError as exc:
+        raise OperatorAuthError(
+            f"{operators_dir} cannot be listed ({exc.strerror})", "bad operator file"
+        ) from None
+    for path in names:
         # Exactly <user>.json: with jdoe.JSON read too, two files could both
         # name jdoe, since a file must be named after its user.
         if path.suffix != ".json" or path.name.startswith("."):
             continue
+        if path.stem.endswith(RECORD_SUFFIX):
+            continue  # a pinning record, read by pinning.py
         record = _identity(path)
         fp = record["fingerprint"]
         if fp in identities:
@@ -218,7 +452,7 @@ def challenge(command: str, store: Path, fingerprint: str, nonce: bytes) -> byte
         (
             CHALLENGE_LABEL,
             command.encode(),
-            str(store).encode(),
+            os.path.realpath(store).encode(),
             fingerprint.encode(),
             nonce,
         )
@@ -240,6 +474,80 @@ def esign_message(
     a NUL byte, so the fields cannot run into each other."""
     fields = (record, meaning, user, name, fingerprint, signed_at, nonce)
     return b"\0".join((ESIGN_LABEL, *(f.encode() for f in fields)))
+
+
+PROOF_KIND = "card check"  # a card check entry
+PROOF_ENROLMENT = "enrolment"  # the entry that pins an operator
+PROOF_KINDS = (PROOF_KIND, PROOF_ENROLMENT)
+
+
+def proof_body(
+    user: str,
+    fingerprint: str,
+    node: str | None,
+    signed_at: str,
+    nonce: str,
+    kind: str = PROOF_KIND,
+) -> dict:
+    """What a proof says: this card (its certificate), for this user, on this
+    node (none before the node has an id), at this time, with this nonce, for
+    the kind of entry that keeps it."""
+    return {
+        "version": 1,
+        "kind": kind,
+        "user": user,
+        "fingerprint": fingerprint,
+        "node": node,
+        "signed_at": signed_at,
+        "nonce": nonce,
+    }
+
+
+def proof_message(body: dict) -> bytes:
+    """The label, a NUL byte and the body as JSON with sorted keys, no spaces
+    and ASCII only, so the label cannot be taken for a body or the reverse."""
+    text = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return PROOF_LABEL + b"\0" + text.encode()
+
+
+_SLOT_HEAD = re.compile(r"^Slot (\d+) \((0x[0-9a-fA-F]+)\):\s*(.*)$")
+
+
+def parse_token_slots(text: str) -> list[dict]:
+    """The slots pkcs11-tool --list-token-slots prints, each as a dict of its
+    "slot_id" (the id in parentheses, which --slot takes), its "description"
+    and the fields under it by name ("token label", "token flags")."""
+    blocks: list[dict] = []
+    current = None
+    for line in text.splitlines():
+        head = _SLOT_HEAD.match(line)
+        if head:
+            current = {"slot_id": head.group(2), "description": head.group(3).strip()}
+            blocks.append(current)
+        elif line.startswith("Slot "):
+            current = {"slot_id": None, "description": line.partition(":")[2].strip()}
+            blocks.append(current)
+        elif current is not None and ":" in line:
+            key, _, value = line.partition(":")
+            current[key.strip()] = value.strip()
+    return blocks
+
+
+def pick_token(blocks: list[dict], label: str | None) -> dict | None:
+    """The one token the label names: its label equal to label, and no other
+    present token's label starting with label (pkcs11-tool's --token-label
+    takes the first label that starts with its value, so such a pair cannot be
+    told apart by it). Without a label, the only token. Else None."""
+    tokens = [b for b in blocks if "token label" in b]
+    if label is None:
+        return tokens[0] if len(tokens) == 1 else None
+    exact = [b for b in tokens if b["token label"] == label]
+    clash = [
+        b
+        for b in tokens
+        if b["token label"] != label and b["token label"].startswith(label)
+    ]
+    return exact[0] if len(exact) == 1 and not clash else None
 
 
 def card_problem(module: str, output: str) -> str | None:
@@ -373,12 +681,15 @@ class CardAuthenticator:
         token: str | None = None,
         key_id: str = DEFAULT_KEY_ID,
         timeout: float = TIMEOUT,
+        idle_limit: int | None = None,
     ):
+        self.idle_limit = idle_limit
         self.operators_dir = Path(operators_dir)
         self.module = module or default_module()
-        self.token = token
+        self.token = token or None
         self.key_id = key_id
         self.timeout = timeout
+        self._slot_id: str | None = None
 
     @classmethod
     def from_env(cls, operators_dir: Path, environ) -> "CardAuthenticator":
@@ -387,11 +698,36 @@ class CardAuthenticator:
             module=environ.get(MODULE_ENV) or None,
             token=environ.get(TOKEN_ENV) or None,
             key_id=environ.get(OBJECT_ID_ENV) or DEFAULT_KEY_ID,
+            idle_limit=idle_days(environ),
         )
 
-    def authenticate(self, command: str, store: Path, pin: bytes) -> dict:
+    @staticmethod
+    def _expected(fp: str, expect: str | None) -> None:
+        """Refuse, before the card is sent the PIN, a card whose certificate is
+        not the one expected: the card read earlier may have been swapped for
+        another while the PIN was asked for."""
+        if expect is not None and fp != expect:
+            raise OperatorAuthError(
+                "the card in the reader is not the one that was checked; it was "
+                "not sent the PIN",
+                "card changed",
+                fp,
+            )
+
+    def _check_idle(self, who: str, fp: str) -> None:
+        """Refuse an operator the idle limit has disabled, before the card is
+        asked to sign."""
+        problem = idle_problem(self.operators_dir.parent, who, self.idle_limit)
+        if problem:
+            raise OperatorAuthError(problem, "idle", fp)
+
+    def authenticate(
+        self, command: str, store: Path, pin: bytes, expect: str | None = None
+    ) -> dict:
         """Facts about the operator who signed, or OperatorAuthError: the
-        fingerprint and subject, and user and name for a named operator."""
+        fingerprint and subject, and user and name for a named operator. With
+        expect, a fingerprint, a card with another certificate is refused
+        before it is sent the PIN."""
         pinned = load_pinned(self.operators_dir)
         if not pinned:
             raise OperatorAuthError(
@@ -404,6 +740,7 @@ class CardAuthenticator:
             work = Path(tmp)
             os.chmod(work, 0o700)
             _, fp = self._presented(work)
+            self._expected(fp, expect)
             cert = pinned.get(fp)
             if cert is None:
                 raise OperatorAuthError(
@@ -414,7 +751,8 @@ class CardAuthenticator:
                 )
             _check_validity(cert, fp)
             _check_key(cert, fp)
-            message = challenge(command, store, fp, secrets.token_bytes(32))
+            self._check_idle(identities.get(fp, {}).get("user") or fp, fp)
+            message = challenge(command, store, fp, rng.random_bytes(32))
             signature = self._sign(work, cert, message, pin, fp)
         self._verify(cert, signature, message, fp)
         return {"fingerprint": fp, "subject": subject(cert), **identities.get(fp, {})}
@@ -461,6 +799,7 @@ class CardAuthenticator:
                     fp,
                 )
             user, name = identity["user"], identity["name"]
+            self._check_idle(user, fp)
             if roles is not None and role not in roles.get(user, []):
                 raise OperatorAuthError(
                     f"{user} does not hold the {role} role needed to sign for "
@@ -469,7 +808,7 @@ class CardAuthenticator:
                     fp,
                 )
             signed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            nonce = secrets.token_hex(16)
+            nonce = rng.random_hex(16)
             message = esign_message(record, meaning, user, name, fp, signed_at, nonce)
             signature = self._sign(work, cert, message, pin, fp)
         self._verify(cert, signature, message, fp)
@@ -489,11 +828,14 @@ class CardAuthenticator:
         roles: dict | None = None,
         role: str | None = None,
         purpose: str = "sign this",
+        expect: str | None = None,
     ) -> dict:
         """The card signs message_for(user, name, fingerprint, signed_at,
         nonce), with the same checks as esign: a pinned, named certificate,
         valid now, with a key the kernel accepts, and with roles set the
-        operator must hold role; all before the card is asked to sign. Facts
+        operator must hold role; all before the card is asked to sign. With expect,
+        a fingerprint, a card with another certificate is refused before it is
+        sent the PIN. Facts
         about the signer and the signature (hex), or OperatorAuthError."""
         pinned = load_pinned(self.operators_dir)
         if not pinned:
@@ -506,6 +848,7 @@ class CardAuthenticator:
             work = Path(tmp)
             os.chmod(work, 0o700)
             _, fp = self._presented(work)
+            self._expected(fp, expect)
             cert = pinned.get(fp)
             if cert is None:
                 raise OperatorAuthError(
@@ -525,6 +868,7 @@ class CardAuthenticator:
                     fp,
                 )
             user, name = identity["user"], identity["name"]
+            self._check_idle(user, fp)
             if roles is not None and role not in roles.get(user, []):
                 raise OperatorAuthError(
                     f"{user} does not hold the {role} role needed to {purpose}",
@@ -532,7 +876,7 @@ class CardAuthenticator:
                     fp,
                 )
             signed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            nonce = secrets.token_hex(16)
+            nonce = rng.random_hex(16)
             message = message_for(user, name, fp, signed_at, nonce)
             signature = self._sign(work, cert, message, pin, fp)
         self._verify(cert, signature, message, fp)
@@ -572,24 +916,67 @@ class CardAuthenticator:
                 _check_key(pinned[fp], fp)
             except OperatorAuthError as exc:
                 problem = str(exc)
+        if problem is None:
+            who = facts.get("user") or fp
+            problem = idle_problem(self.operators_dir.parent, who, self.idle_limit)
         facts["problem"] = problem
         return facts
 
-    def check(self, store: Path, pin: bytes) -> dict:
+    def certificate(self) -> tuple[x509.Certificate, str]:
+        """The certificate on the card and its SHA-256 fingerprint (hex), read
+        without the PIN."""
+        with tempfile.TemporaryDirectory(prefix="ngari-card-") as tmp:
+            work = Path(tmp)
+            os.chmod(work, 0o700)
+            return self._presented(work)
+
+    def check(
+        self,
+        store: Path,
+        pin: bytes,
+        command: str = CARD_CHECK,
+        expect: str | None = None,
+        proof_for: tuple[str, str, str | None] | None = None,
+    ) -> dict:
         """Prove the card holds the key for the certificate it presents,
         whether or not it is pinned: a fresh challenge for `keys card-check`
-        signed with the PIN, verified against the card's own certificate.
-        Facts about the card, or OperatorAuthError. Changes nothing."""
+        (or the command named) signed with the PIN, verified against the card's
+        own certificate. With expect, a fingerprint, a card with another
+        certificate is refused before it is sent the PIN. With proof_for, a
+        kind (PROOF_KINDS), a user and a node id (or None), the card signs a
+        proof body under ngari-card-proof-v1 in place of the challenge, with
+        the same single PIN presentation, and the facts carry `proof`:
+        signed_at, nonce, node and the signature (hex). Facts about the card, or OperatorAuthError.
+        Changes nothing."""
         with tempfile.TemporaryDirectory(prefix="ngari-card-") as tmp:
             work = Path(tmp)
             os.chmod(work, 0o700)
             cert, fp = self._presented(work)
+            self._expected(fp, expect)
             _check_validity(cert, fp)
             _check_key(cert, fp)
-            message = challenge(CARD_CHECK, store, fp, secrets.token_bytes(32))
+            proof = None
+            if proof_for is None:
+                message = challenge(command, store, fp, rng.random_bytes(32))
+            else:
+                proof = {
+                    "signed_at": datetime.now(timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    ),
+                    "nonce": rng.random_hex(16),
+                    "node": proof_for[2],
+                }
+                message = proof_message(
+                    proof_body(
+                        proof_for[1], fp, proof["node"], proof["signed_at"],
+                        proof["nonce"], proof_for[0],
+                    )
+                )  # fmt: skip
             signature = self._sign(work, cert, message, pin, fp)
         self._verify(cert, signature, message, fp, against="its own")
-        return {
+        if proof is not None:
+            proof["signature"] = signature.hex()
+        facts = {
             "fingerprint": fp,
             "subject": subject(cert),
             "key": _key_type(cert.public_key()),
@@ -598,6 +985,9 @@ class CardAuthenticator:
             "pinned": fp in load_pinned(self.operators_dir),
             "pem": cert.public_bytes(serialization.Encoding.PEM),
         }
+        if proof is not None:
+            facts["proof"] = proof
+        return facts
 
     def _presented(self, work: Path) -> tuple[x509.Certificate, str]:
         """The certificate on the card and its SHA-256 fingerprint. No PIN."""
@@ -658,7 +1048,43 @@ class CardAuthenticator:
                 fp,
             ) from None
 
-    def _tool(self, work, *args, pin: bytes | None = None, fingerprint="unknown"):
+    def _slot(self, work: Path) -> str:
+        """The id of the slot of the token the settings name, or of the only
+        token when they name none, found once and used for every call of this
+        authenticator, so the certificate, the signature and the PIN all go to
+        the slot that was looked at. With no label and not exactly one token
+        present, nothing is chosen and the call is refused."""
+        if self._slot_id is None:
+            listing = self._tool(work, "--list-token-slots", labelled=False)
+            text = listing.decode("utf-8", "replace")
+            found = pick_token(parse_token_slots(text), self.token)
+            if found is None or not found.get("slot_id"):
+                if self.token is None:
+                    reason = (
+                        "no single token is present; with several, set "
+                        f"{TOKEN_ENV} to the label of the one to use"
+                    )
+                else:
+                    reason = (
+                        "no single token has exactly the label "
+                        f"{self.token!r}, or its label is the start of another "
+                        "token's label; token labels must not be the start of "
+                        "one another"
+                    )
+                raise OperatorAuthError(
+                    card_problem(self.module, text) or reason, "card"
+                )
+            self._slot_id = found["slot_id"]
+        return self._slot_id
+
+    def _tool(
+        self,
+        work,
+        *args,
+        pin: bytes | None = None,
+        fingerprint="unknown",
+        labelled: bool = True,
+    ):
         tool = shutil.which("pkcs11-tool")
         if tool is None:
             raise OperatorAuthError(
@@ -667,8 +1093,6 @@ class CardAuthenticator:
                 fingerprint,
             )
         argv = [tool, "--module", self.module]
-        if self.token:
-            argv += ["--token-label", self.token]
         env = {k: v for k, v in os.environ.items() if k != _PIN_VAR}
         if pin is not None:
             try:
@@ -685,6 +1109,8 @@ class CardAuthenticator:
                     "the PIN holds a NUL byte", "no pin", fingerprint
                 )
             env[_PIN_VAR] = text
+        if labelled:
+            argv += ["--slot", self._slot(Path(work))]
         try:
             proc = subprocess.run(
                 [*argv, *args],

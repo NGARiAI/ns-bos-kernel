@@ -1,6 +1,7 @@
-"""Optional PCR policy, only reachable through `keys restore` with a
-recovery bundle in hand. Every PCR here belongs to a software TPM; nothing
-extends a PCR on the hardware chip."""
+"""Optional PCR policy on a key that exists, set through `keys restore` with
+a recovery bundle in hand; the selection a new store's first start seals
+under is in test_tpm_first_start.py. Every PCR here belongs to a software
+TPM; nothing extends a PCR on the hardware chip."""
 
 import json
 import os
@@ -214,6 +215,7 @@ def test_cli_takes_pcrs_from_the_flag_or_environment(soft_tpm, tmp_path, capsys)
     bundle = _bundle(tmp_path, key)
     secret = tmp_path / "pass"
     secret.write_bytes(PASS)
+    secret.chmod(0o600)
     env = {
         "NGARI_DATA_DIR": str(tmp_path / "data"),
         "NGARI_TPM_TCTI": soft_tpm,
@@ -290,6 +292,7 @@ def test_the_cli_reports_the_missing_bank(soft_tpm, tmp_path, monkeypatch, capsy
     _store(tmp_path, key)
     secret = tmp_path / "pass"
     secret.write_bytes(PASS)
+    secret.chmod(0o600)
     _without_sha256(monkeypatch)
     env = {"NGARI_DATA_DIR": str(tmp_path / "data"), "NGARI_TPM_TCTI": soft_tpm}
     argv = ["restore", "--bundle", str(_bundle(tmp_path, key)), "--passphrase-file",

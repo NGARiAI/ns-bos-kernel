@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "files": [
+    {
+      "path": "assets/THIRD-PARTY-NOTICES.txt",
+      "size": 110565,
+      "sha256": "9075283a8ea8eccdd5e0ad54d6046fd8ed4ddebb2fcca5989440673d04e07a6c"
+    },
+    {
+      "path": "assets/atkinson-hyperlegible-mono-BhaQrNff.woff2",
+      "size": 25600,
+      "sha256": "4cf41c5cacdb2e98311929f3a482e95b2299ca34e6f389e8968a9075e355d58a"
+    },
+    {
+      "path": "assets/atkinson-hyperlegible-next-Dtk9iI5R.woff2",
+      "size": 48188,
+      "sha256": "abde1ad5cf78b9ac575ef90d991f2e9101eb0b3b6668bde9a00e2e1e27d99afd"
+    },
+    {
+      "path": "assets/main-B4WQUd5w.js",
+      "size": 742166,
+      "sha256": "1702aa82bb74367505bb8ca78b789a2ef77916027b1c46b56cf3ca016623339c"
+    },
+    {
+      "path": "assets/style-CiRV2eqm.css",
+      "size": 35557,
+      "sha256": "edf0391823276b4da3ff94cc8ad83ae7a15e8e830db3d374013787373914e84e"
+    },
+    {
+      "path": "assets/theme-691968f7.js",
+      "size": 443,
+      "sha256": "691968f735e3e96422a5094baf95b224ec380fde84784f4792fd6afc0c94c760"
+    },
+    {
+      "path": "index-test.html",
+      "size": 856,
+      "sha256": "ef6e06df3c12ac23f678fbbb9fe75611b4edd7be9f7a738eca1abb63cfd35b1b"
+    },
+    {
+      "path": "index.html",
+      "size": 663,
+      "sha256": "488291e60cbc378cc46297890e83dd428a1d3d94c4837ec6fa346cbf1ac80e88"
+    }
+  ]
+}

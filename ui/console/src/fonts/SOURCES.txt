@@ -1,0 +1,23 @@
+Typefaces served by the console. Variable fonts on one weight axis (200 to 800),
+upright only, woff2, unmodified from the published release files.
+Licence: SIL Open Font License 1.1 (the two OFL-*.txt files in this directory).
+
+file: atkinson-hyperlegible-next.woff2
+sha256: abde1ad5cf78b9ac575ef90d991f2e9101eb0b3b6668bde9a00e2e1e27d99afd
+source: https://github.com/googlefonts/atkinson-hyperlegible-next
+commit: 7925f50f649b3813257faf2f4c0b381011f434f1
+path: fonts/webfonts/AtkinsonHyperlegibleNext[wght].woff2
+
+file: atkinson-hyperlegible-mono.woff2
+sha256: 4cf41c5cacdb2e98311929f3a482e95b2299ca34e6f389e8968a9075e355d58a
+source: https://github.com/googlefonts/atkinson-hyperlegible-next-mono
+commit: 154d50362016cc3e873eb21d242cd0772384c8f9
+path: fonts/webfonts/AtkinsonHyperlegibleMono[wght].woff2
+
+file: OFL-atkinson-hyperlegible-next.txt
+sha256: aca6a428580965d2297d1b718042dd427c2a9443ece3b0d02d758e161e0c4030
+source: https://github.com/googlefonts/atkinson-hyperlegible-next/blob/7925f50f649b3813257faf2f4c0b381011f434f1/OFL.txt
+
+file: OFL-atkinson-hyperlegible-mono.txt
+sha256: 1ebb31cf7393164f20d10c1d48406cddb5314feff8465531cf1e4ba37e9dd740
+source: https://github.com/googlefonts/atkinson-hyperlegible-next-mono/blob/154d50362016cc3e873eb21d242cd0772384c8f9/OFL.txt

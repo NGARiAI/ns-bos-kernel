@@ -32,7 +32,6 @@ from core.kernel.sandbox.seccomp import (
     PROCESS_SYSCALLS,
     SYSCALL_NUMBERS,
     _build_blocklist_filter,
-    apply_seccomp,
     generate_bpf_bytes,
     get_profile,
     get_seccomp_profile,
@@ -272,7 +271,6 @@ def test_strict_seccomp_blocks_socket(sandbox):
 
 @requires_bwrap
 def test_seccomp_isolation_end_to_end(sandbox):
-    assert apply_seccomp.__name__  # module path exists
     caps = sandbox.get_capabilities()
     assert caps["sandbox"] == "bubblewrap"
     assert caps["namespace_isolation"] is True
