@@ -1647,9 +1647,10 @@ def test_a_save_from_a_thread_while_tasks_are_created(tmp_path, monkeypatch):
 
     monkeypatch.setattr(agent_runtime, "asdict", slow)
     monkeypatch.setattr(agent_runtime, "_write_state", lambda *args: None)
-    errors, done = [], threading.Event()
+    errors, done, started = [], threading.Event(), threading.Event()
 
     def saver():
+        started.wait(10)  # the first task is made before the saves begin
         for _ in range(20):
             try:
                 scheduler.save_tasks()
@@ -1663,6 +1664,7 @@ def test_a_save_from_a_thread_while_tasks_are_created(tmp_path, monkeypatch):
     while not done.is_set() and made < 5000:
         scheduler.create_task("agent-1", "work", {})
         made += 1
+        started.set()
     worker.join(60)
     assert errors == [] and made > 0
 

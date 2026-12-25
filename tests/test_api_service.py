@@ -990,6 +990,10 @@ def kernel_of_another_user(policy: dict):
     """A kernel with its service, running as `nobody` in a process of its
     own. Gives its data directory, then stops it when sent back to."""
     base = Path(tempfile.mkdtemp(prefix="ngari-api-"))
+    # A copy of the kernel's code that nobody can read: the checkout may sit
+    # below a home directory that no other user enters.
+    shutil.copytree(ROOT / "core", base / "tree" / "core",
+                    ignore=shutil.ignore_patterns("__pycache__"))  # fmt: skip
     os.chown(base, NOBODY, NOBODY)
     code = (
         "import json, os, sys\n"
@@ -1014,7 +1018,7 @@ def kernel_of_another_user(policy: dict):
     env.pop("NGARI_DATA_DIR", None)
     proc = subprocess.Popen(
         [sys.executable, "-c", code, str(base / "data"), json.dumps(policy)],
-        cwd=ROOT, env=env, user=NOBODY, group=NOBODY, extra_groups=[],
+        cwd=base / "tree", env=env, user=NOBODY, group=NOBODY, extra_groups=[],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     )  # fmt: skip
     try:

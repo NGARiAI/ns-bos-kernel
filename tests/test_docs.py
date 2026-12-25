@@ -689,6 +689,14 @@ def _detail_keys(node, assigned, func):
     return keys
 
 
+def _constant(constants, path, name):
+    """The strings name holds as a module constant: its own module's value,
+    as the name resolves there, else any module's, for a name it imports."""
+    if (path, name) in constants:
+        return constants[(path, name)]
+    return set().union(*(v for (_, n), v in constants.items() if n == name))
+
+
 def _written_entries():
     """action -> the details keys its entries can hold, for every entry the
     data plane and the keys, audit, records and state commands write."""
@@ -697,10 +705,10 @@ def _written_entries():
         for path in (DOC_DIR.parent / "core").rglob("*.py")
     }
     constants = {}
-    for tree in trees.values():
+    for path, tree in trees.items():
         for node in tree.body:
             if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
-                constants[node.targets[0].id] = _values(node.value)
+                constants[(path, node.targets[0].id)] = _values(node.value)
     entries = {}
     for path, tree in trees.items():
         for func in ast.walk(tree):
@@ -725,7 +733,7 @@ def _written_entries():
                 if isinstance(action, ast.Name):
                     actions = set().union(
                         *map(_values, assigned.get(action.id, []))
-                    ) or (constants.get(action.id, set()))
+                    ) or _constant(constants, path, action.id)
                 else:
                     actions = _values(action)
                 assert actions, f"{path.name}:{call.lineno}: action not read"
