@@ -31,7 +31,14 @@ def test_status_reports_every_section(kernel):
     kernel.register_agent("CEO", "strategic")
     kernel.start()
     status = kernel.get_status()
-    assert set(status) == {"kernel", "hardware", "agents", "fleet", "data_sovereignty"}
+    assert set(status) == {
+        "kernel",
+        "hardware",
+        "agents",
+        "fleet",
+        "data_sovereignty",
+        "console",
+    }
     assert status["kernel"]["status"] == "running"
     assert status["kernel"]["uptime_seconds"] >= 0
     assert status["agents"]["agents"] == 1

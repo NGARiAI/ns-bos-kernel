@@ -12,9 +12,11 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -22,6 +24,17 @@ from pathlib import Path
 from typing import Any
 
 from cryptography.fernet import InvalidToken
+
+# The runaway guard, from the inference package under the name this module
+# was loaded under (core/kernel/__init__.py loads both flat); run as a script,
+# neither flat name resolves, so the package name is the fallback.
+if __name__.startswith("core.kernel."):
+    from core.kernel.inference import runaway as _runaway
+else:
+    try:
+        from inference import runaway as _runaway
+    except ImportError:
+        from core.kernel.inference import runaway as _runaway
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +46,30 @@ class AgentStateEnum(Enum):
     PAUSED = "paused"
     ERROR = "error"
     TERMINATED = "terminated"
+
+
+class TaskStatus(str, Enum):
+    """The status of a task, as tasks.json holds it. A task is pending until
+    it runs, running while its handler runs, then completed, error, or held:
+    stopped by its runaway guard, or found with counters that do not read.
+    A held task is never run again by the scheduler until a person releases
+    its trip (`agents release`): back to pending, or ended, which is final."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    ERROR = "error"
+    HELD = "held"
+    ENDED = "ended"
+
+
+# The status values a task file may hold.
+_STATUSES = frozenset(status.value for status in TaskStatus)
+# The statuses a task does not leave: its record is not changed by a load.
+_TERMINAL = frozenset(
+    status.value
+    for status in (TaskStatus.COMPLETED, TaskStatus.ERROR, TaskStatus.ENDED)
+)
 
 
 class TaskPriority(Enum):
@@ -61,7 +98,7 @@ class Task:
     action: str
     payload: dict
     priority: TaskPriority = TaskPriority.NORMAL
-    status: str = "pending"
+    status: str = TaskStatus.PENDING.value
     created_at: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -69,6 +106,34 @@ class Task:
     completed_at: str | None = None
     result: Any | None = None
     error: str | None = None
+    # The ids of the agents this task was created under, oldest first: those
+    # whose delegated task the creating call ran in, then the agent that
+    # created it. Empty for a task the application created.
+    delegated_by: list = field(default_factory=list)
+    # The id of the agent that created the task, or None for a task created
+    # with no agent named.
+    created_by: str | None = None
+    # The runaway guard's counters (runaway.COUNTERS), kept before each
+    # model request and each round of tool calls, or None before the first.
+    counters: dict | None = None
+    # Why the task is held: reason, limit, count and value, fixed words and
+    # whole numbers (runaway.Trip), with the id of the trip that paused its
+    # agent (`trip`) when the kernel paused it, or None when it is not held.
+    # A hold that is no trip's (counters, status, delegation) has `since`, the
+    # UTC time it was set.
+    held: dict | None = None
+    # The ceilings a person raised for this task when they released its trip,
+    # each limit's name with what was added to it, or None.
+    extended: dict | None = None
+
+
+def _delegators(value) -> list:
+    """value as a task's list of delegating agent ids, or ValueError."""
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) and item for item in value
+    ):
+        raise ValueError("a task's delegated_by is a list of agent ids")
+    return value
 
 
 @dataclass
@@ -101,6 +166,27 @@ _FORMAT_MARK = b'"ngari-encrypted-v1"'
 # The key id given to an envelope whose own key id cannot be read: it never
 # matches a real key, so such a file is refused and left alone, never set aside.
 UNKNOWN_KEY_ID = "unreadable"
+
+
+class KernelRefusal(PermissionError):
+    """A refusal the kernel raises in its own set words, which name a reason
+    and an escaped name and never a path or a caller's text. A task's error
+    and its log line keep these words; any other error is recorded by its
+    type alone (_failure_text)."""
+
+
+class AgentPaused(KernelRefusal):
+    """The task's agent is paused by a runaway trip: the task is not run and
+    stays as it is, pending, until a person releases the trip. Recognised by
+    its agent_paused attribute, so a class from either copy of this module
+    is one."""
+
+    agent_paused = True
+
+
+# The two names this module is imported under (core/kernel/__init__.py puts
+# its folder on sys.path): a KernelRefusal from either copy is one.
+_RUNTIME_MODULES = ("agent_runtime", "core.kernel.agent_runtime")
 
 
 class StateKeyError(RuntimeError):
@@ -276,34 +362,55 @@ def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
 
+_ISO_TIME = re.compile(
+    r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{3}|\.\d{6})?(Z|[+-]\d\d:\d\d)",
+    re.ASCII,
+)
+
+
 def _parse_iso(value) -> datetime | None:
+    """The time in value, or None. Only the form the kernel writes, with a
+    zone, reads, so the result is the same on every supported Python; a Z is
+    UTC (3.11 is the first to read it)."""
+    if not isinstance(value, str) or not _ISO_TIME.fullmatch(value):
+        return None
+    if value[-1] == "Z":
+        value = value[:-1] + "+00:00"
     try:
-        when = datetime.fromisoformat(value) if isinstance(value, str) else None
+        return datetime.fromisoformat(value)
     except ValueError:
         return None
-    return when if when is not None and when.tzinfo is not None else None
 
 
 def _is_message_name(name: str) -> bool:
     return _MESSAGE_NAME.fullmatch(name) is not None
 
 
-def _read_bytes(path: Path) -> bytes:
+def _read_bytes(path: Path, strict: bool = False) -> bytes:
+    """The file's bytes; none when it is not there. Any other error is
+    taken as none too, unless strict, which raises it."""
     try:
         return path.read_bytes()
+    except FileNotFoundError:
+        return b""
     except OSError:
+        if strict:
+            raise
         return b""
 
 
-def sealed_state(data_dir) -> dict:
+def sealed_state(data_dir, strict: bool = False) -> dict:
     """What encrypted agent state exists under a runtime's data directory:
     the number of encrypted files and the key ids they name. The registry, the
     task file and one message are read; other messages are counted by name,
-    so this costs little at start however many messages there are."""
+    so this costs little at start however many messages there are. A file
+    that cannot be read counts as not encrypted, unless strict: then the
+    OSError is raised, for a caller that must not take unread state for
+    plain."""
     base = Path(data_dir)
     key_ids, files = set(), 0
     for path in (base / "registry" / "registry.json", base / "tasks" / "tasks.json"):
-        key_id = _sealed_key_id(_read_bytes(path))
+        key_id = _sealed_key_id(_read_bytes(path, strict))
         if key_id is not None:
             files += 1
             key_ids.add(key_id)
@@ -316,10 +423,40 @@ def sealed_state(data_dir) -> dict:
                     files += 1
                     sample = sample or entry.path
     if sample is not None:
-        key_id = _sealed_key_id(_read_bytes(Path(sample)))
+        key_id = _sealed_key_id(_read_bytes(Path(sample), strict))
         if key_id is not None:
             key_ids.add(key_id)
     return {"files": files, "key_ids": key_ids}
+
+
+def state_key_ids(data_dir) -> dict[str, int]:
+    """How many encrypted state files name each key id. Every file is read:
+    the registry, the task file and each encrypted message. sealed_state
+    reads one message and is what a start uses; this is for deciding that a
+    key is not needed."""
+    base = Path(data_dir)
+    paths = [base / "registry" / "registry.json", base / "tasks" / "tasks.json"]
+    comm = base / "comm"
+    if comm.is_dir():
+        with os.scandir(comm) as entries:
+            paths += [
+                Path(entry.path)
+                for entry in entries
+                if entry.name.endswith(".enc.json") and _is_message_name(entry.name)
+            ]
+    found: dict[str, int] = {}
+    for path in paths:
+        key_id = _sealed_key_id(_read_bytes(path))
+        if key_id is not None:
+            found[key_id] = found.get(key_id, 0) + 1
+    return found
+
+
+def _reads(cipher, key_id: str) -> bool:
+    """Whether cipher opens a file that names key_id: the key it writes
+    under, or one it keeps to read what an older key wrote."""
+    opens = getattr(cipher, "opens", None)
+    return opens(key_id) if opens is not None else key_id == cipher.key_id
 
 
 def _open_state(path: Path, cipher) -> tuple[bytes, bool]:
@@ -337,14 +474,19 @@ def _open_state(path: Path, cipher) -> tuple[bytes, bool]:
             f"{path} is encrypted (key id {key_id}) and this runtime was given no "
             "key; start it through the kernel"
         )
-    if key_id != cipher.key_id:
+    if not _reads(cipher, key_id):
         raise StateKeyError(
             f"{path} was encrypted under another master key (key id {key_id}; "
             f"the key in use has {cipher.key_id}). Restore the master key it was "
             "written under"
         )
     try:
-        return cipher.decrypt(json.loads(raw)["token"]), True
+        token = json.loads(raw)["token"]
+        if getattr(cipher, "binds_names", False):
+            return cipher.decrypt(token, key_id, _state_name(path)), True
+        if key_id == cipher.key_id:
+            return cipher.decrypt(token), True
+        return cipher.decrypt(token, key_id), True  # an older key it still reads
     except (
         ValueError,
         KeyError,
@@ -356,23 +498,230 @@ def _open_state(path: Path, cipher) -> tuple[bytes, bool]:
         raise ValueError(f"damaged encrypted state ({type(exc).__name__})") from None
 
 
-def _seal(data: bytes, cipher) -> bytes:
-    """The envelope for data, proven to decrypt back to the same bytes before
-    it can replace anything."""
-    token = cipher.encrypt(data)
-    if cipher.decrypt(token) != data:
+def _state_name(path: Path) -> str:
+    """The name a state file's contents are sealed for: the file's, without
+    the suffix that says whether it is encrypted, so a message keeps it
+    when it is encrypted or decrypted in place."""
+    name = Path(path).name
+    for suffix in (".enc.json", ".json"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def _seal(data: bytes, cipher, path: Path | None = None) -> bytes:
+    """The envelope for data, sealed for the state file at path and proven
+    to decrypt back to the same bytes before it can replace anything."""
+    if getattr(cipher, "binds_names", False):
+        name = _state_name(path) if path is not None else ""
+        # The key and its id from one moment: the envelope must name the
+        # key the token is under, though the cipher's key may change.
+        key_id, token = cipher.seal(data, name)
+        opened = cipher.decrypt(token, key_id, name)
+    else:
+        key_id = cipher.key_id
+        token = cipher.encrypt(data)
+        opened = cipher.decrypt(token)
+    if opened != data:
         raise RuntimeError("encrypted state did not decrypt to what was written")
-    envelope = {"format": ENVELOPE_FORMAT, "key_id": cipher.key_id, "token": token}
+    envelope = {"format": ENVELOPE_FORMAT, "key_id": key_id, "token": token}
     return json.dumps(envelope).encode()
 
 
 def _write_state(path: Path, data: bytes, cipher, seal: bool) -> None:
-    _write_durably(path, _seal(data, cipher) if seal else data)
+    _write_durably(path, _seal(data, cipher, path) if seal else data)
 
 
 def _no_audit(action: str, resource: str, details: dict) -> None:
     """The default audit hook: a runtime built alone records nothing. The
     kernel passes one that writes to the data plane's chain."""
+
+
+def _deliver_plainly(callback: Callable, message: dict, topic: str, owner) -> None:
+    """The default deliver hook: a runtime built alone hands every message
+    to every subscriber. The kernel passes one that runs the subscriber as
+    a call of its own and may hold a message back. owner is what the permit
+    hook returned when the subscription was made."""
+    callback(message)
+
+
+def _no_permit(kind: str, target: str) -> None:
+    """The default permit hook: a runtime built alone refuses nothing. The
+    kernel passes one that holds the acting agent to its manifest. kind is
+    the permission (tasks_for, publish or subscribe) and target what it is
+    asked for: an agent id or a topic. kind `run` asks whether the agent a
+    task belongs to may act at all. The hook raises PermissionError to
+    refuse."""
+
+
+# The error a task holds when its agent may not act and its handler never ran.
+TASK_REFUSED = "Refused: the agent this task belongs to may not act"
+# The most agents a task may be delegated by, the one that creates it
+# included, so that A tasking B tasking A ends.
+MAX_DELEGATION = 4
+# The reasons create_task refuses a task for, recorded through the refused
+# hook and named in the error.
+DELEGATION_TOO_DEEP = "delegation too deep"
+TASKS_PER_DAY = "tasks per day"
+# The reason a second run of a task that is executing is refused for.
+ALREADY_RUNNING = "already running"
+# The reasons a task is held when its counters, or its status, do not read.
+COUNTERS_UNREADABLE = "counters"
+STATUS_UNREADABLE = "status"
+DELEGATION_UNREADABLE = "delegation"
+
+
+def _no_limits(agent_id) -> dict:
+    """The default limits hook: a runtime built alone gives every task the
+    kernel's default task limits (runaway.TASK_DEFAULTS). The kernel passes
+    one that reads the agent's signed manifest."""
+    return {}
+
+
+def _no_refusal(reason: str, kind: str = "task", agent_id=None) -> None:
+    """The default refused hook: a runtime built alone records no refusal of
+    a task it does not create or run. The kernel passes one that records it:
+    kind task for create_task, run, with the task's agent, for a run."""
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _utc_day(when: datetime):
+    """The UTC day of when; a time with no zone is taken as UTC."""
+    return (when.astimezone(timezone.utc) if when.tzinfo else when).date()
+
+
+def _created_day(task: "Task"):
+    """The UTC day a task was created on, or None when its time does not read
+    or has no UTC day (the last hours of year 9999 west of UTC)."""
+    when = _parse_iso(task.created_at)
+    try:
+        return _utc_day(when) if when is not None else None
+    except OverflowError:
+        return None
+
+
+def _is_tripped(exc: BaseException) -> bool:
+    """Whether exc is RunawayTripped: the class of this module's runaway
+    module, or one of that name from either name it is loaded under, with
+    the trip's reason on it."""
+    if isinstance(exc, _runaway.RunawayTripped):
+        return True
+    return (
+        type(exc).__name__ == "RunawayTripped"
+        and type(exc).__module__ in ("inference.runaway", _runaway.CANONICAL_MODULE)
+        and hasattr(exc, "reason")
+    )
+
+
+def _set_status(task: "Task", status: str) -> bool:
+    """Set task's status, unless it is held: a hold is never overwritten
+    but by _hold, which keeps it. Whether the status was set."""
+    if task.status == TaskStatus.HELD.value:
+        return False
+    task.status = status
+    return True
+
+
+def _record_refusal(record: Callable, *args) -> None:
+    """record(*args); an Exception from it is logged by its type alone, so
+    the refusal stands, and an interrupt goes on as it is."""
+    try:
+        record(*args)
+    except Exception as exc:  # noqa: BLE001 - the refusal stands
+        logger.error("A refusal could not be recorded: %s", type(exc).__name__)
+
+
+# A trip's id, as the kernel makes one (agent_manifest.TRIP_ID).
+_TRIP_ID = re.compile(r"[0-9a-f]{16}", re.ASCII)
+# The ceilings a release may raise for one task.
+_CEILINGS = ("task_steps", "task_tool_calls", "task_tokens", "task_seconds")
+
+
+def _extended(limits, extended) -> dict:
+    """limits with each ceiling in extended raised by what extended adds to
+    it, at most its own value again and at most the most its range allows.
+    ValueError when extended is not a map of ceilings to whole numbers from
+    1: the task's limits then cannot be had."""
+    limits = dict(limits)
+    if not isinstance(extended, dict | None):
+        raise ValueError("a task's extended is a map")  # noqa: TRY004 - one refusal
+    for key, more in (extended or {}).items():
+        if key not in _CEILINGS or type(more) is not int or more < 1:
+            raise ValueError("a task's extended raises ceilings by whole numbers")
+        base = _runaway.limits_of(limits)[key]
+        limits[key] = min(base + min(more, base), _runaway.TASK_LIMITS[key][1])
+    return limits
+
+
+def _untripped(reason: str, now: datetime) -> dict:
+    """The hold of a task stopped for a reason that is no trip's (counters,
+    status or delegation that do not read): fixed words, whole numbers and
+    the UTC time it was set, as `agents trips` shows its age. The time is
+    kept inside held, so a kernel that does not know it reads the task."""
+    when = now.astimezone(timezone.utc) if now.tzinfo else now
+    return {"reason": reason, "limit": "-", "count": 0, "value": 0,
+            "since": when.strftime("%Y-%m-%dT%H:%M:%SZ")}  # fmt: skip
+
+
+def _held_fields(trip) -> dict:
+    """A trip as a held task keeps it: fixed words and whole numbers only."""
+    return _runaway.fixed_trip(trip)._asdict()
+
+
+class _TaskGuard:
+    """A task's runaway guard, as the scheduler hands it to the tool loop:
+    the guard's own answers, with its counters kept in the task and saved
+    durably before each model request and each round of tool calls that it
+    allows. A save that fails trips the guard as fault, and the request or
+    round does not go ahead."""
+
+    def __init__(self, guard, keep: Callable[[], None]):
+        self.guard = guard
+        self._keep = keep
+
+    @property
+    def trip(self):
+        return self.guard.trip
+
+    def _kept(self):
+        try:
+            self._keep()
+        except Exception:  # noqa: BLE001 - not kept means not spent
+            logger.error("Runaway guard: the task's counters could not be saved")
+            self.guard.trip = _runaway.FAULT
+            return self.guard.trip
+        return None
+
+    def before_request(self, prompt_bytes, max_tokens):
+        allowed = self.guard.before_request(prompt_bytes, max_tokens)
+        if type(allowed) is not float:
+            return allowed
+        return self._kept() or allowed
+
+    def time_left(self):
+        return self.guard.time_left()
+
+    def after_reply(self, prompt_tokens, output_tokens, output_bytes):
+        return self.guard.after_reply(prompt_tokens, output_tokens, output_bytes)
+
+    def before_round(self, calls):
+        trip = self.guard.before_round(calls)
+        return trip if trip is not None else self._kept()
+
+    def after_result(self, tool_name, arguments, result, failed):
+        return self.guard.after_result(tool_name, arguments, result, failed)
+
+    def error(self):
+        return self.guard.error()
+
+
+def _no_sponsor(config) -> dict:
+    """The default sponsor hook: a runtime built alone registers every agent.
+    The kernel passes one that checks the agent's manifest."""
+    return {}
 
 
 def _write_json(path: Path, data, **dump_kwargs) -> None:
@@ -491,9 +840,13 @@ class AgentRegistry:
         audit: Callable[[str, str, dict], None] | None = None,
         cipher=None,
         encrypt: bool = False,
+        sponsor: Callable[[AgentConfig], dict] | None = None,
     ):
         """cipher opens encrypted state; encrypt writes it encrypted. A file
-        that was already encrypted is written encrypted whatever encrypt says."""
+        that was already encrypted is written encrypted whatever encrypt says.
+        sponsor is called with the config before an agent is registered: it
+        raises to refuse the agent, and what it returns goes into the
+        registration's audit entry. With none, every agent is registered."""
         registry_dir = registry_dir or (
             os.environ.get("NGARI_DATA_DIR")
             or str(Path.home() / ".ngari" / "kernel" / "agents" / "registry")
@@ -501,6 +854,7 @@ class AgentRegistry:
         if encrypt and cipher is None:
             raise ValueError("encrypting agent state needs a cipher")
         self._audit = audit or _no_audit
+        self._sponsor = sponsor or _no_sponsor
         self._cipher = cipher
         self._encrypt = encrypt
         self.registry_dir = Path(registry_dir)
@@ -592,6 +946,9 @@ class AgentRegistry:
             [config.version, config.description, config.environment],
             MAX_DESCRIPTION_BYTES,
         )  # fmt: skip
+        # Before anything changes: a refused agent leaves no trace in the
+        # registry.
+        sponsorship = self._sponsor(config)
         existing = self.find_by_name(config.name)
         if existing is not None:
             # By value: the double import makes two AgentConfig classes, and
@@ -615,6 +972,7 @@ class AgentRegistry:
                         "name": config.name,
                         "type": config.agent_type,
                         "outcome": "updated",
+                        **sponsorship,
                     },
                 )
             return existing.agent_id
@@ -630,7 +988,12 @@ class AgentRegistry:
         self._audit(
             "agent_registered",
             agent_id,
-            {"name": config.name, "type": config.agent_type, "outcome": "created"},
+            {
+                "name": config.name,
+                "type": config.agent_type,
+                "outcome": "created",
+                **sponsorship,
+            },
         )
         return agent_id
 
@@ -663,6 +1026,19 @@ class AgentRegistry:
                     agent_id,
                     {"from": before, "to": agent.state.value},
                 )
+
+
+def _failure_text(failure: BaseException) -> str:
+    """What a task's error and its log line hold: a KernelRefusal's own
+    words, from either import of this module, and for anything else,
+    a plain PermissionError included, the error's type alone, as its text
+    can hold a path or a payload."""
+    if any(
+        cls.__name__ == "KernelRefusal" and cls.__module__ in _RUNTIME_MODULES
+        for cls in type(failure).__mro__
+    ):
+        return str(failure)[:500]
+    return type(failure).__name__
 
 
 def _logged(value: Any, limit: int = 200) -> str:
@@ -759,7 +1135,37 @@ class TaskScheduler:
         audit: Callable[[str, str, dict], None] | None = None,
         cipher=None,
         encrypt: bool = False,
+        permit: Callable[[str, str], None] | None = None,
+        delegation: Callable[[], list] | None = None,
+        scope: Callable[[Task], contextlib.AbstractContextManager] | None = None,
+        limits: Callable[[str], Mapping] | None = None,
+        creator: Callable[[], str | None] | None = None,
+        refused: Callable[..., None] | None = None,
+        now: Callable[[], datetime] | None = None,
+        creator_limits: Callable[[str], Mapping] | None = None,
+        clock: Callable[[], float] | None = None,
+        tripped: Callable[[Task], str | None] | None = None,
+        release: Callable[[Task], Mapping | None] | None = None,
+        ended: Callable[[Task], Mapping | None] | None = None,
     ):
+        """delegation gives the agents a task created now is delegated by,
+        and scope the context a task's handler runs in (a kernel keeps the
+        delegators there, so what the handler asks for can be held to them).
+        limits(agent_id) gives an agent's task limits (runaway.TASK_LIMITS;
+        any left out take their defaults, and the kernel defaults with no
+        hook); it raises PermissionError to refuse. creator gives the id of
+        the agent that creates a task now, or None, and creator_limits its
+        limits (limits when not given); refused(reason, kind, agent_id)
+        records a task create_task refuses (kind task) or a run refused
+        (kind run, with the task's agent); now gives the time, in UTC, and clock
+        the monotonic time a task's guard counts its seconds by. tripped(task)
+        is called for a task its guard holds, and gives the id of the trip
+        that paused its agent, or None; release(task) gives a person's
+        release of a held task's trip (outcome `resumed` or `ended`, and
+        `extend` and `extend_by` for a ceiling raised), or None; ended(task)
+        gives the end a person filed for a task held with no trip (its
+        `reason` and `since`), or None. An end is only ever final: nothing
+        a person files puts a held task with no trip back to pending."""
         scheduler_dir = scheduler_dir or (
             os.environ.get("NGARI_DATA_DIR")
             or str(Path.home() / ".ngari" / "kernel" / "tasks")
@@ -767,6 +1173,27 @@ class TaskScheduler:
         if encrypt and cipher is None:
             raise ValueError("encrypting agent state needs a cipher")
         self._audit = audit or _no_audit
+        self._permit = permit or _no_permit
+        self._delegation = delegation or list
+        self._scope = scope or (lambda task: contextlib.nullcontext())
+        self._limits = limits or _no_limits
+        self._creator_limits = creator_limits or self._limits
+        self._creator = creator or (lambda: None)
+        self._refused = refused or _no_refusal
+        self._now = now or _utc_now
+        self._clock = clock or time.monotonic
+        self._tripped = tripped or (lambda task: None)
+        self._release = release or (lambda task: None)
+        self._ended = ended or (lambda task: None)
+        # One save at a time: a task's guard saves from the thread its
+        # handler runs in. One create at a time: the count and the save go
+        # together.
+        self._save_lock = threading.RLock()
+        self._create_lock = threading.Lock()
+        # The ids of the tasks a run is executing now, guarded by _run_lock:
+        # a task runs once at a time.
+        self._executing: set[str] = set()
+        self._run_lock = threading.Lock()
         self._cipher = cipher
         self._encrypt = encrypt
         self.scheduler_dir = Path(scheduler_dir)
@@ -774,6 +1201,21 @@ class TaskScheduler:
         self.tasks: dict[str, Task] = {}
         self.handlers: dict[str, Callable] = {}
         self._load_tasks()
+        # The UTC day tasks are counted in, which never goes back, and how
+        # many tasks each agent created in it: from the tasks on disk, so a
+        # restart keeps the count.
+        # A task dated more than a day ahead of the clock is not counted, so
+        # one wrong date cannot hold the count in a day far off.
+        self._day = _utc_day(self._now())
+        latest = self._day + timedelta(days=1)
+        made = [(t.created_by, _created_day(t)) for t in self.tasks.values()]
+        made = [
+            (agent, day)
+            for agent, day in made
+            if isinstance(agent, str) and day and day <= latest
+        ]
+        self._day = max([self._day, *(day for _agent, day in made)])
+        self._made_today = Counter(agent for agent, day in made if day == self._day)
 
     def _load_tasks(self):
         """Load tasks from disk. A file that does not parse is renamed aside,
@@ -786,6 +1228,7 @@ class TaskScheduler:
             raw, sealed = _open_state(tasks_file, self._cipher)
             data = json.loads(raw)
             tasks = {}
+            moved = []  # (task, status before) of each task this load holds
             for task_id, task_data in data.items():
                 task_data = dict(task_data)
                 if (
@@ -796,22 +1239,80 @@ class TaskScheduler:
                 task_data["priority"] = _priority(
                     task_data.get("priority", TaskPriority.NORMAL.value)
                 )
-                tasks[task_id] = Task(**task_data)
+                task = Task(**task_data)
+                try:
+                    unreadable = len(_delegators(task.delegated_by)) > MAX_DELEGATION
+                except ValueError:
+                    unreadable = True
+                if (
+                    unreadable
+                    and task.status != TaskStatus.HELD.value
+                    and not (isinstance(task.status, str) and task.status in _TERMINAL)
+                ):
+                    # create_task writes a list of at most MAX_DELEGATION agent
+                    # ids: anything else is a file edited by hand. The task is
+                    # held and never run; the other tasks keep their counters
+                    # and holds. A task held already stays as it is, and its
+                    # run holds it again after a release. A task that is
+                    # finished (completed, error, ended) never runs again, so
+                    # its record and its end stand as they were filed.
+                    logger.warning(
+                        "Task %s held: its delegated_by does not read",
+                        _logged(task_id),
+                    )
+                    before = task.status
+                    task.status = TaskStatus.HELD.value
+                    task.held = _untripped(DELEGATION_UNREADABLE, self._now())
+                    moved.append((task, before))
+                if not isinstance(task.status, str) or task.status not in _STATUSES:
+                    # Not a status this scheduler sets: held, never run.
+                    logger.warning(
+                        "Task %s held: its status does not read", _logged(task_id)
+                    )
+                    before = task.status
+                    task.status = TaskStatus.HELD.value
+                    task.held = _untripped(STATUS_UNREADABLE, self._now())
+                    moved.append((task, before))
+                tasks[task_id] = task
             json.dumps(self._tasks_data(tasks), default=str)  # can be saved again
         except (ValueError, TypeError, AttributeError, KeyError, RecursionError) as exc:
             _set_aside(tasks_file, exc, "Task file")
             return
         self.tasks.update(tasks)
         _settle(self, tasks_file, raw, sealed)
+        if moved:
+            self._saved_hold(moved)
+
+    def _saved_hold(self, moved: list) -> None:
+        """Save the holds a load set, which are in memory only until a save,
+        and record each as task_state_changed. The holds govern this process
+        whatever the save did, so they are recorded once here, after the save
+        is tried and whether or not it worked; a later save does not record
+        them again. A save or an entry that fails is logged by its type and
+        the start goes on: a hold set again at the next load stands in memory
+        meanwhile."""
+        try:
+            self.save_tasks()
+        except Exception as exc:  # noqa: BLE001 - the start goes on
+            logger.error("The holds of the task file could not be saved: %s",
+                         type(exc).__name__)  # fmt: skip
+        for task, before in moved:
+            if not isinstance(before, str) or before not in _STATUSES:
+                before = "(not a status)"
+            try:
+                self._moved(task, before)
+            except Exception as exc:  # noqa: BLE001 - the start goes on
+                logger.error("A hold could not be recorded: %s", type(exc).__name__)
 
     def save_tasks(self):
-        """Save tasks to disk: complete or not at all."""
-        _write_state(
-            self.scheduler_dir / "tasks.json",
-            json.dumps(self._tasks_data(self.tasks), default=str).encode(),
-            self._cipher,
-            self._encrypt,
-        )
+        """Save tasks to disk: complete or not at all, one save at a time."""
+        with self._save_lock:
+            _write_state(
+                self.scheduler_dir / "tasks.json",
+                json.dumps(self._tasks_data(self.tasks), default=str).encode(),
+                self._cipher,
+                self._encrypt,
+            )
 
     @staticmethod
     def _tasks_data(tasks: dict) -> dict:
@@ -834,41 +1335,87 @@ class TaskScheduler:
         payload: dict,
         priority: TaskPriority = TaskPriority.NORMAL,
     ) -> str:
-        """Create a new task"""
+        """Create a new task. Refused with KernelRefusal, and recorded
+        through the refused hook, when it would be delegated by more than
+        MAX_DELEGATION agents, or when the agent that creates it has created
+        its tasks_per_day in this UTC day."""
         _require_text(agent_id=agent_id, action=action)
         _require_size("the payload", payload, MAX_PAYLOAD_BYTES)
-        task_id = str(uuid.uuid4())
-        task = Task(
-            task_id=task_id,
-            agent_id=agent_id,
-            action=action,
-            payload=payload,
-            priority=_priority(priority),
-        )
-        self.tasks[task_id] = task
-        try:
-            self.save_tasks()
-        except BaseException:
-            del self.tasks[task_id]
-            raise
+        priority = _priority(priority)
+        delegated_by = _delegators(list(self._delegation()))
+        if len(delegated_by) > MAX_DELEGATION:
+            self._refuse(DELEGATION_TOO_DEEP)
+        creator = self._creator()
+        creator = creator if isinstance(creator, str) and creator else None
+        with self._create_lock:
+            now = self._now()
+            if creator is not None:
+                self._refuse_past_the_day(creator, now)
+            # Asked last: a call refused for its arguments must not use up an
+            # approval, or be recorded as let through.
+            self._permit("tasks_for", agent_id)
+            task_id = str(uuid.uuid4())
+            task = Task(
+                task_id=task_id,
+                agent_id=agent_id,
+                action=action,
+                payload=payload,
+                priority=priority,
+                created_at=now.isoformat(),
+                delegated_by=delegated_by,
+                created_by=creator,
+            )
+            # Changed under the save lock: a guard saves from the thread its
+            # handler runs in.
+            with self._save_lock:
+                self.tasks[task_id] = task
+                try:
+                    self.save_tasks()
+                except BaseException:
+                    del self.tasks[task_id]
+                    raise
+            if creator is not None:
+                self._made_today[creator] += 1
         logger.info(
             "Task created: %s - %s (priority: %s)",
             task_id, _logged(action), task.priority.name,
         )  # fmt: skip
-        self._audit(
-            "task_created",
-            task_id,
-            {
-                "agent_id": agent_id,
-                "action": str(action),
-                "priority": task.priority.name,
-            },
-        )
+        details = {
+            "agent_id": agent_id,
+            "action": str(action),
+            "priority": task.priority.name,
+        }
+        if task.delegated_by:
+            details["delegated_by"] = list(task.delegated_by)
+        self._audit("task_created", task_id, details)
         return task_id
+
+    def _refuse(self, reason: str) -> None:
+        """Record that create_task refuses a task for reason, and refuse it:
+        a record that fails is logged by its type and still refuses, and an
+        interrupt in the record goes on as it is."""
+        _record_refusal(self._refused, reason)
+        raise KernelRefusal(f"Refused: {reason}")
+
+    def _refuse_past_the_day(self, creator: str, now: datetime) -> None:
+        """Refuse the task when creator has created its tasks_per_day in
+        this UTC day. The day goes forward with the clock and never back: a
+        clock set back counts in the latest day seen. Limits that cannot be
+        had refuse the task."""
+        day = _utc_day(now) if now.tzinfo else None
+        if day is None:
+            raise KernelRefusal("Refused: the clock gives no UTC time")
+        if day > self._day:
+            self._day, self._made_today = day, Counter()
+        per_day = _runaway.limits_of(self._creator_limits(creator))["tasks_per_day"]
+        if self._made_today[creator] >= per_day:
+            self._refuse(TASKS_PER_DAY)
 
     def get_pending_tasks(self) -> list[Task]:
         """Get pending tasks sorted by priority"""
-        pending = [t for t in self.tasks.values() if t.status == "pending"]
+        pending = [
+            t for t in self.tasks.values() if t.status == TaskStatus.PENDING.value
+        ]
         return sorted(pending, key=lambda t: t.priority.value, reverse=True)
 
     def _moved(self, task: Task, before: str) -> None:
@@ -881,22 +1428,238 @@ class TaskScheduler:
         )
         self._audit("task_state_changed", task_id, {"from": before, "to": task.status})
 
+    def _guard_for(self, task: Task):
+        """A runaway guard for task, from its agent's task limits. Limits
+        that cannot be had, or that are not task limits, refuse the task
+        with PermissionError: no task runs unguarded."""
+        try:
+            limits = _extended(self._limits(task.agent_id), task.extended)
+            return _runaway.Guard(limits, clock=self._clock)
+        except Exception as exc:
+            if getattr(exc, "agent_paused", False):
+                raise
+            logger.error("The task's limits could not be had: %s", type(exc).__name__)
+            raise PermissionError("the task's limits could not be had") from None
+
+    def _claim(self, task: Task, statuses: tuple) -> bool | None:
+        """Mark task as executing when its status is one of statuses and no
+        other run of it is executing: True. False when its status is not
+        one of them, None when another run of it is executing; the task is
+        then not touched."""
+        key = str(task.task_id)
+        with self._run_lock:
+            if key in self._executing:
+                return None
+            if task.status not in statuses:
+                return False
+            self._executing.add(key)
+            return True
+
+    def _stopped(self, task: Task, guard) -> None:
+        """Keep the counters of a task whose handler was stopped by an
+        exception that is not an Exception, hold it when its guard tripped,
+        and save it; a failure is logged by its type alone."""
+        try:
+            task.counters = guard.snapshot()
+        except Exception as exc:  # noqa: BLE001 - the stop goes on
+            logger.error("Task counters could not be read: %s", type(exc).__name__)
+        if guard.trip is not None:
+            self._hold(task, guard.trip)
+        try:
+            self.save_tasks()
+            self._moved(task, TaskStatus.RUNNING.value)
+        except Exception as exc:  # noqa: BLE001 - the stop goes on
+            logger.error(
+                "Task could not be saved as it stopped: %s", type(exc).__name__
+            )
+
+    def _hold(self, task: Task, trip) -> None:
+        """Set task held with the trip's fixed fields, unless it is held
+        already: a hold is never overwritten."""
+        if task.status == TaskStatus.HELD.value:
+            return
+        task.status = TaskStatus.HELD.value
+        task.held = _held_fields(trip)
+        logger.warning(
+            "Task %s held: reason=%s limit=%s count=%d value=%d",
+            _logged(task.task_id), *task.held.values(),
+        )  # fmt: skip
+        try:
+            trip_id = self._tripped(task)
+        except Exception as exc:  # noqa: BLE001 - the task stays held
+            logger.error("The trip could not be filed: %s", type(exc).__name__)
+            trip_id = None
+        if isinstance(trip_id, str) and _TRIP_ID.fullmatch(trip_id):
+            task.held["trip"] = trip_id
+
+    def _settle_releases(self) -> None:
+        """Apply each release a person filed for a held task's trip: resumed
+        puts the task back to pending, with a raised ceiling kept in
+        extended when one was given, and ended ends it; and each end a person
+        filed for a task held with no trip, which only ends it. Saved, then
+        recorded as task_state_changed. A release or an end that cannot be
+        had leaves the task held."""
+        changed = []
+        with self._save_lock:
+            for task in list(self.tasks.values()):
+                held = task.held if task.status == TaskStatus.HELD.value else None
+                if not isinstance(held, dict):
+                    continue
+                trip = held.get("trip")
+                if not (isinstance(trip, str) and _TRIP_ID.fullmatch(trip)):
+                    # A trip id that is not the form the kernel makes has no
+                    # release to read: the hold is only ever ended.
+                    if self._end_untripped(task, held):
+                        changed.append(task)
+                    continue
+                try:
+                    release = self._release(task)
+                except Exception as exc:  # noqa: BLE001 - the task stays held
+                    logger.error("A release could not be read: %s", type(exc).__name__)
+                    continue
+                if release is None:
+                    continue
+                outcome = release.get("outcome")
+                if outcome == "resumed":
+                    task.status = TaskStatus.PENDING.value
+                    task.held = None
+                    key, more = release.get("extend"), release.get("extend_by")
+                    if key is not None:
+                        task.extended = {**(task.extended or {})}
+                        task.extended.setdefault(key, more)
+                elif outcome == "ended":
+                    task.status = TaskStatus.ENDED.value
+                    task.completed_at = datetime.now(timezone.utc).isoformat()
+                else:
+                    continue
+                changed.append(task)
+            if not changed:
+                return
+            self.save_tasks()
+        for task in changed:
+            self._moved(task, TaskStatus.HELD.value)
+
+    def _end_untripped(self, task: Task, held: dict) -> bool:
+        """End task, held with no trip, when a person filed its end and the
+        end names the hold the task has now (its reason and since): a hold
+        set again, or by another reason, is not the one the person ended.
+        Nothing here sets the task pending. Whether it was ended. The caller
+        holds _save_lock."""
+        try:
+            end = self._ended(task)
+        except Exception as exc:  # noqa: BLE001 - the task stays held
+            logger.error("An end could not be read: %s", type(exc).__name__)
+            return False
+        if (
+            end is None
+            or end.get("reason") != held.get("reason")
+            or end.get("since") != held.get("since")
+        ):
+            return False
+        task.status = TaskStatus.ENDED.value
+        task.completed_at = datetime.now(timezone.utc).isoformat()
+        return True
+
     async def execute_task(self, task: Task) -> Any:
         """Execute a task. Every state change is saved and then audited, and
         the audit calls sit outside the handler's try, so a failing append is
-        never recorded as the task's own error."""
+        never recorded as the task's own error.
+
+        Only a pending task runs, or one left running by a stop, which runs
+        again only when the application asks for it here: a task that is
+        completed, error or held returns None untouched. A second run of a
+        task while one is executing is refused with KernelRefusal, recorded
+        through the refused hook, and the task is not touched.
+
+        The handler runs in a task scope (runaway.TASK_SCOPE) that carries
+        a runaway guard made from the task limits of the task's agent and
+        the counters the task kept, so a chat_with_tools call in it is held
+        to them. A guard that trips, or RunawayTripped from the handler,
+        holds the task: it is saved held with the trip's fixed fields, never
+        failed and never run again; a trip holds it also when the handler
+        then ends by an exception that is not an Exception, such as a
+        cancellation. A task whose counters do not read is held before its
+        handler runs."""
+        self._settle_releases()
+        claimed = self._claim(
+            task, (TaskStatus.PENDING.value, TaskStatus.RUNNING.value)
+        )
+        if claimed is None:
+            _record_refusal(self._refused, ALREADY_RUNNING, "run", task.agent_id)
+            raise KernelRefusal(f"Refused: {ALREADY_RUNNING}")
+        if not claimed:
+            return None
+        try:
+            return await self._execute_claimed(task)
+        finally:
+            with self._run_lock:
+                self._executing.discard(str(task.task_id))
+
+    async def _execute_claimed(self, task: Task) -> Any:
         # A task file edited by hand can hold any JSON as the action; one that
         # cannot be a handler name fails alone instead of stopping the queue.
         if not isinstance(task.action, str) or task.action not in self.handlers:
             before = task.status
-            task.status = "error"
-            task.error = f"No handler registered for action: {task.action}"
+            if not _set_status(task, TaskStatus.ERROR.value):
+                return None
+            task.error = "No handler registered for the action"
             self.save_tasks()
             self._moved(task, before)
             return None
+        try:
+            too_long = len(_delegators(task.delegated_by)) > MAX_DELEGATION
+            unreadable = False
+        except ValueError:
+            too_long, unreadable = False, True
+        if too_long or unreadable:
+            # More delegators than create_task allows, or a list that is not
+            # of agent ids: held, never run, also when a release has put the
+            # task back to pending.
+            before = task.status
+            if not _set_status(task, TaskStatus.HELD.value):
+                return None
+            task.held = _untripped(DELEGATION_UNREADABLE, self._now())
+            self.save_tasks()
+            self._moved(task, before)
+            logger.warning(
+                "Task %s held: its delegated_by is %s",
+                _logged(task.task_id),
+                "not a list of agent ids" if unreadable else "too long",
+            )
+            return None
+        try:
+            with self._scope(task):  # the permit sees the agents it is delegated by
+                self._permit("run", task.agent_id)
+            guard = self._guard_for(task)
+        except PermissionError as exc:
+            if getattr(exc, "agent_paused", False):
+                return None  # left as it is until a person releases the trip
+            # The handler does not run for an agent that may not act.
+            before = task.status
+            if not _set_status(task, TaskStatus.ERROR.value):
+                return None
+            task.error = TASK_REFUSED
+            self.save_tasks()
+            self._moved(task, before)
+            return None
+        try:
+            if task.counters is not None:
+                guard.restore(task.counters)
+        except ValueError:
+            before = task.status
+            if not _set_status(task, TaskStatus.HELD.value):
+                return None
+            task.held = _untripped(COUNTERS_UNREADABLE, self._now())
+            self.save_tasks()
+            self._moved(task, before)
+            logger.warning(
+                "Task %s held: its counters do not read", _logged(task.task_id)
+            )
+            return None
 
         before, started = task.status, task.started_at
-        task.status = "running"
+        if not _set_status(task, TaskStatus.RUNNING.value):
+            return None
         task.started_at = datetime.now(timezone.utc).isoformat()
         self.save_tasks()
         try:
@@ -904,40 +1667,76 @@ class TaskScheduler:
         except BaseException:
             # The handler has not run: put the task back so the next run takes
             # it, rather than leave it saved as running and never run.
-            task.status, task.started_at = before, started
+            if _set_status(task, before):
+                task.started_at = started
             with contextlib.suppress(OSError):
                 self.save_tasks()
             raise
 
+        def keep() -> None:
+            task.counters = guard.snapshot()
+            self.save_tasks()
+
+        held = _TaskGuard(guard, keep)
         failure = None
         result = None
+        ended = False
+        token = _runaway.TASK_SCOPE.set((str(task.task_id), held))
         try:
-            handler = self.handlers[task.action]
-            result = handler(task.payload)
-            if asyncio.iscoroutine(result):
-                result = await result
-        except Exception as e:  # noqa: BLE001 - task boundary, recorded as task error
-            failure = e
+            try:
+                handler = self.handlers[task.action]
+                with self._scope(task):
+                    result = handler(task.payload)
+                    if asyncio.iscoroutine(result):
+                        result = await result
+            except Exception as e:  # noqa: BLE001 - task boundary, recorded as task error
+                failure = e
+            ended = True
+        finally:
+            _runaway.TASK_SCOPE.reset(token)
+            if not ended:
+                # Left by a cancellation or an interrupt: the counters are
+                # kept, and a trip holds the task, before it goes on. A
+                # failure here is logged by its type and does not replace it.
+                self._stopped(task, guard)
 
-        task.completed_at = datetime.now(timezone.utc).isoformat()
-        if failure is None:
-            task.status = "completed"
+        task.counters = guard.snapshot()
+        trip = guard.trip
+        if trip is None and failure is not None and _is_tripped(failure):
+            trip = tuple(
+                getattr(failure, key, None) for key in ("reason", "limit", "count", "value")
+            )  # fmt: skip
+        if trip is not None or task.status == TaskStatus.HELD.value:
+            self._hold(task, trip)  # a hold set while it ran stands
+        elif failure is None:
+            task.completed_at = datetime.now(timezone.utc).isoformat()
+            _set_status(task, TaskStatus.COMPLETED.value)
             task.result = _storable(result)
         else:
-            task.status = "error"
-            task.error = str(failure)
-            logger.error("Task %s failed: %s", task.task_id, _logged(failure, 500))
+            task.completed_at = datetime.now(timezone.utc).isoformat()
+            _set_status(task, TaskStatus.ERROR.value)
+            task.error = _failure_text(failure)
+            logger.error("Task %s failed: %s", task.task_id, _logged(task.error, 500))
         self.save_tasks()
-        self._moved(task, "running")
-        return result if failure is None else None
+        self._moved(task, TaskStatus.RUNNING.value)
+        held_now = task.status == TaskStatus.HELD.value
+        return result if failure is None and trip is None and not held_now else None
 
     async def process_queue(self):
-        """Process all pending tasks"""
-        pending = self.get_pending_tasks()
+        """Process all pending tasks, highest priority first. Each is claimed
+        just before it runs, so a task another run of the queue, or a direct
+        execute_task, has taken or finished is passed over; a held task is
+        not pending, and is not run."""
+        self._settle_releases()
         results = []
-        for task in pending:
-            result = await self.execute_task(task)
-            results.append(result)
+        for task in self.get_pending_tasks():
+            if not self._claim(task, (TaskStatus.PENDING.value,)):
+                continue
+            try:
+                results.append(await self._execute_claimed(task))
+            finally:
+                with self._run_lock:
+                    self._executing.discard(str(task.task_id))
         return results
 
 
@@ -966,6 +1765,8 @@ class InterAgentCommunication:
         audit: Callable[[str, str, dict], None] | None = None,
         cipher=None,
         encrypt: bool = False,
+        permit: Callable[[str, str], None] | None = None,
+        deliver: Callable[[Callable, dict, str, object], None] | None = None,
     ):
         comm_dir = comm_dir or (
             os.environ.get("NGARI_DATA_DIR")
@@ -974,11 +1775,16 @@ class InterAgentCommunication:
         if encrypt and cipher is None:
             raise ValueError("encrypting agent state needs a cipher")
         self._audit = audit or _no_audit
+        self._permit = permit or _no_permit
+        self._deliver = deliver or _deliver_plainly
         self._cipher = cipher
         self._encrypt = encrypt
         self.comm_dir = Path(comm_dir)
         self.comm_dir.mkdir(parents=True, exist_ok=True)
         self.subscribers: dict[str, list[Callable]] = {}
+        # For each subscriber, in the same order, what the permit hook
+        # returned when it subscribed.
+        self._owners: dict[str, list] = {}
         # The latest time the clock was seen at, kept by expire(); publish
         # compares against it to notice a clock that went back.
         self._high_water = _parse_iso(self._load_clock().get("high_water"))
@@ -1003,6 +1809,8 @@ class InterAgentCommunication:
         two in the same second do not overwrite each other."""
         self._check_topic(topic, publishing=True)
         _require_size("the message", message, MAX_PAYLOAD_BYTES)
+        json.dumps(message)  # what is stored below; a TypeError comes now
+        self._permit("publish", topic)
         now = datetime.now(timezone.utc)
         self._note_clock(now)
         name = f"{topic}_{now.strftime('%Y%m%d_%H%M%S_%f')}_{secrets.token_hex(4)}"
@@ -1028,11 +1836,13 @@ class InterAgentCommunication:
         # Each subscriber gets its own copy of what was stored, so one cannot
         # change what the next receives, and those subscribed when it was
         # published: one that subscribes meanwhile waits for the next message.
-        for callback in list(self.subscribers.get(topic, ())):
+        listening = zip(self.subscribers.get(topic, ()), self._owners.get(topic, ()))
+        for callback, owner in list(listening):
             try:
-                callback(json.loads(encoded)["message"])
+                self._deliver(callback, json.loads(encoded)["message"], topic, owner)
             except Exception as e:  # noqa: BLE001 - isolate subscriber failures
-                logger.error("Subscriber callback failed: %s", _logged(e, 500))
+                # The type alone: the text of an error can hold a path.
+                logger.error("Subscriber callback failed: %s", type(e).__name__)
 
     def _load_clock(self) -> dict:
         try:
@@ -1231,9 +2041,9 @@ class InterAgentCommunication:
 
     def subscribe(self, topic: str, callback: Callable):
         """Subscribe to a topic"""
-        if topic not in self.subscribers:
-            self.subscribers[topic] = []
-        self.subscribers[topic].append(callback)
+        owner = self._permit("subscribe", topic)
+        self.subscribers.setdefault(topic, []).append(callback)
+        self._owners.setdefault(topic, []).append(owner)
 
     def get_messages(self, topic: str, limit: int = 10) -> list[dict]:
         """Recent messages for exactly this topic, newest first.
@@ -1244,6 +2054,9 @@ class InterAgentCommunication:
         is checked as well. Unreadable files are skipped with a warning.
         """
         self._check_topic(topic)
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise TypeError("limit must be a whole number")
+        self._permit("subscribe", topic)
         if limit <= 0:
             return []
         prefix = f"{topic}_"
@@ -1287,7 +2100,9 @@ class InterAgentCommunication:
         except (OSError, ValueError, RecursionError):
             logger.warning("Skipping unreadable message file %s", _logged(file.name))
         except StateKeyError as exc:
-            logger.warning("Skipping message file %s: %s", _logged(file.name), exc)
+            logger.warning(
+                "Skipping message file %s: %s", _logged(file.name), type(exc).__name__
+            )
         return None
 
 
@@ -1304,10 +2119,27 @@ class AgentRuntime:
         audit: Callable[[str, str, dict], None] | None = None,
         cipher=None,
         encrypt: bool = False,
+        sponsor: Callable[[AgentConfig], dict] | None = None,
+        permit: Callable[[str, str], None] | None = None,
+        deliver: Callable[[Callable, dict, str, object], None] | None = None,
+        delegation: Callable[[], list] | None = None,
+        scope: Callable[[Task], contextlib.AbstractContextManager] | None = None,
+        limits: Callable[[str], Mapping] | None = None,
+        creator: Callable[[], str | None] | None = None,
+        refused: Callable[..., None] | None = None,
+        creator_limits: Callable[[str], Mapping] | None = None,
+        tripped: Callable[[Task], str | None] | None = None,
+        release: Callable[[Task], Mapping | None] | None = None,
+        ended: Callable[[Task], Mapping | None] | None = None,
     ):
         """encrypt turns agent state encryption on; once any state is
         encrypted it stays on, whatever encrypt says, until it is decrypted on
-        purpose. A runtime given no cipher refuses encrypted state."""
+        purpose. A runtime given no cipher refuses encrypted state. sponsor
+        decides whether an agent may be registered (AgentRegistry), and
+        permit whether a task may be created or a topic published on,
+        subscribed to or read, and deliver hands a message to a subscriber.
+        limits, creator, refused, creator_limits, tripped, release and ended go
+        to the TaskScheduler."""
         data_dir = data_dir or (
             os.environ.get("NGARI_DATA_DIR") or str(Path.home() / ".ngari" / "kernel")
         )
@@ -1319,9 +2151,26 @@ class AgentRuntime:
             )
         self.state_encryption = bool(encrypt or found["files"])
         options = {"audit": audit, "cipher": cipher, "encrypt": self.state_encryption}
-        self.registry = AgentRegistry(os.path.join(data_dir, "registry"), **options)
-        self.scheduler = TaskScheduler(os.path.join(data_dir, "tasks"), **options)
-        self.comm = InterAgentCommunication(os.path.join(data_dir, "comm"), **options)
+        self.registry = AgentRegistry(
+            os.path.join(data_dir, "registry"), sponsor=sponsor, **options
+        )
+        self.scheduler = TaskScheduler(
+            os.path.join(data_dir, "tasks"),
+            permit=permit,
+            delegation=delegation,
+            scope=scope,
+            limits=limits,
+            creator=creator,
+            refused=refused,
+            creator_limits=creator_limits,
+            tripped=tripped,
+            release=release,
+            ended=ended,
+            **options,
+        )
+        self.comm = InterAgentCommunication(
+            os.path.join(data_dir, "comm"), permit=permit, deliver=deliver, **options
+        )
         self.running = False
 
     def start(self):
@@ -1376,6 +2225,9 @@ class AgentRuntime:
             "agents": len(agents),
             "agents_by_state": states,
             "pending_tasks": len(self.scheduler.get_pending_tasks()),
+            "held_tasks": sum(
+                t.status == TaskStatus.HELD.value for t in self.scheduler.tasks.values()
+            ),
             "total_tasks": len(self.scheduler.tasks),
             "state_encryption": self.state_encryption,
         }

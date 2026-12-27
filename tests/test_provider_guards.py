@@ -53,11 +53,12 @@ def test_the_file_provider_refuses_to_create_a_key_beside_a_sealed_one(
 def test_a_data_plane_without_the_provider_setting_stops_on_a_tpm2_store(
     soft_tpm, tmp_path, monkeypatch
 ):
-    # A store on tpm2 with no data stored yet, as right after an install:
-    # the guard that counts encrypted files has nothing to go on.
+    # A store on a sealed master key with no data stored yet: the guard
+    # that counts encrypted files has nothing to go on.
     monkeypatch.setenv("NGARI_KEY_PROVIDER", "tpm2")
     monkeypatch.setenv("NGARI_TPM_TCTI", soft_tpm)
     store = tmp_path / "sovereign"
+    TPMKeyProvider(store / "keys", tcti=soft_tpm).load_or_create()
     SovereignDataPlane(str(store))
     before = _files(store / "keys")
     assert list(before) == ["master.key.sealed"]

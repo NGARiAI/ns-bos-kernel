@@ -97,7 +97,7 @@ Follow conventional commits:
 See `SECURITY.md` for security reporting process. Never include credentials, tokens, or internal IPs in commits. The pre-commit gitleaks hook will reject commits containing secrets.
 
 ## SBOM
-This project maintains an SPDX 2.3 SBOM at `sbom/ns-bos-kernel.spdx.json`. To change a runtime dependency, edit `core/kernel/requirements.in`, run the pip-compile command in the header of `core/kernel/requirements.txt`, then regenerate the SBOM and commit all three together:
+This project maintains an SPDX 2.3 SBOM at `sbom/ns-bos-kernel.spdx.json`. To change a runtime dependency, edit `core/kernel/requirements.in`, run `make lock` (needs `uv`), then regenerate the SBOM and commit all three together:
 
 ```bash
 make sbom

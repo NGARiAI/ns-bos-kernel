@@ -11,12 +11,13 @@ import math
 
 import pytest
 from cryptography import x509
+from cryptography.exceptions import InternalError, UnsupportedAlgorithm
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 from cryptography.x509.oid import NameOID
 
-from core.kernel.data_plane import append_audit, keys_cli, records_cli
+from core.kernel.data_plane import append_audit, fips, keys_cli, records_cli
 from core.kernel.data_plane.operator_auth import (
     esign_message,
     identity_bytes,
@@ -28,7 +29,7 @@ def _cert(key, cn="Jane Doe"):
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
     now = datetime.datetime.now(datetime.timezone.utc)
     algorithm = None if isinstance(key, ed25519.Ed25519PrivateKey) else hashes.SHA256()
-    return (
+    builder = (
         x509.CertificateBuilder()
         .subject_name(name)
         .issuer_name(name)
@@ -36,8 +37,14 @@ def _cert(key, cn="Jane Doe"):
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(days=1))
         .not_valid_after(now + datetime.timedelta(days=30))
-        .sign(key, algorithm)
     )
+    try:
+        return builder.sign(key, algorithm)
+    except (UnsupportedAlgorithm, InternalError, ValueError):
+        if not fips.probe({fips.FIPS_ENV: "1"})["ok"]:
+            raise
+        # A FIPS-only library will not sign with a key the kernel refuses.
+        pytest.skip("this library refuses to sign with the weak key the test needs")
 
 
 def _fp(cert):
@@ -148,7 +155,7 @@ def test_a_signature_anyone_could_make_is_not_reported_valid(tmp_path, capsys):
     assert ": valid" not in out and "it must be below 2^256" in out
     path = tmp_path / "universal.pem"
     path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-    args = ["pin-operator", "--cert", str(path), "--user", "mallory"]
+    args = ["pin-operator", "--without-card", "--cert", str(path), "--user", "mallory"]
     assert keys_cli.cli(args, {"NGARI_DATA_DIR": str(tmp_path / "data")}) == 1
 
 
@@ -169,7 +176,7 @@ def test_a_key_that_cannot_be_read_is_refused_not_a_crash(tmp_path, capsys):
     _store(tmp_path)
     path = tmp_path / "card.der"
     path.write_bytes(_unknown_curve_der())
-    args = ["pin-operator", "--cert", str(path), "--user", "jdoe"]
+    args = ["pin-operator", "--without-card", "--cert", str(path), "--user", "jdoe"]
     assert keys_cli.cli(args, {"NGARI_DATA_DIR": str(tmp_path / "data")}) == 1
     assert "has a key that cannot be read" in capsys.readouterr().err
 
@@ -215,7 +222,7 @@ def test_a_weak_certificate_is_not_pinned(tmp_path, capsys):
     cert = _cert(_rsa(1024))
     path = tmp_path / "weak.pem"
     path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-    args = ["pin-operator", "--cert", str(path), "--user", "jdoe"]
+    args = ["pin-operator", "--without-card", "--cert", str(path), "--user", "jdoe"]
     assert keys_cli.cli(args, {"NGARI_DATA_DIR": str(tmp_path / "data")}) == 1
     assert f"certificate {_fp(cert)[:16]} has an RSA key of 1024 bits" in (
         capsys.readouterr().err
@@ -242,6 +249,7 @@ def weak_card(soft_card, tmp_path):
     # A wrong PIN: were the card asked to sign, the reason would be "pin".
     pin = tmp_path / "pin"
     pin.write_text("999999")
+    pin.chmod(0o600)
     return store, cert, env, str(pin)
 
 
@@ -254,6 +262,7 @@ def test_the_gate_refuses_a_weak_card_before_it_signs(weak_card, tmp_path, capsy
     store, cert, env, pin = weak_card
     secret = tmp_path / "pass"
     secret.write_bytes(b"correct horse battery staple")
+    secret.chmod(0o600)
     out = tmp_path / "bundle.json"
     args = ["export-recovery", "--out", str(out), "--passphrase-file", str(secret),
             "--pin-file", pin]  # fmt: skip

@@ -39,6 +39,7 @@ def _env(tmp_path, card, **extra):
 def _pin_file(tmp_path, pin=PIN):
     path = tmp_path / "pin"
     path.write_text(pin + "\n")
+    path.chmod(0o600)
     return path
 
 
@@ -163,5 +164,6 @@ def test_a_missing_pin_file_is_reported(soft_card, tmp_path, capsys):
     env = _env(tmp_path, soft_card)
     argv = ["card-check", "--pin-file", str(tmp_path / "missing")]
     assert keys_cli.cli(argv, env) == 1
-    assert capsys.readouterr().err.startswith("card-check: ")
+    last = capsys.readouterr().err.splitlines()[-1]
+    assert last.startswith("card-check: ")
     assert os.environ.get("NGARI_CARD_PIN") is None

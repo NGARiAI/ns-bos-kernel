@@ -74,6 +74,26 @@ def test_without_hard_links_nothing_is_overwritten_either(
     ]
 
 
+@pytest.mark.parametrize("module", MODULES, ids=lambda m: m.__name__.rsplit(".", 1)[-1])
+def test_when_every_name_is_taken_the_file_stays_and_nothing_is_overwritten(
+    tmp_path, same_second, monkeypatch, module
+):
+    tried = []
+
+    def taken(src, dst):
+        tried.append(os.fspath(dst))
+        raise FileExistsError(errno.EEXIST, "File exists")
+
+    monkeypatch.setattr(os, "link", taken)
+    path = tmp_path / "state.json"
+    path.write_text("kept")
+    with pytest.raises(FileExistsError, match="no free name to keep state.json"):
+        module._keep_aside(path, "corrupt")
+    assert len(tried) == 1000 and len(set(tried)) == 1000
+    assert path.read_text() == "kept"
+    assert [p.name for p in tmp_path.iterdir()] == ["state.json"]
+
+
 def test_two_rejected_twins_in_one_second_are_both_kept(tmp_path, same_second):
     sync = network_sync.NetworkSynchronization(str(tmp_path))
     sync.update_twin("pref.a", 1)

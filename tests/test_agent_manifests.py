@@ -13,10 +13,12 @@ from cryptography.hazmat.primitives import hashes
 from core.kernel.data_plane import agents_cli
 from core.kernel.data_plane.agent_manifest import (
     MANIFEST_LABEL,
+    MAX_DAYS,
     TIME_FORMAT,
     ManifestError,
     canonical,
     check_agent,
+    check_shape,
     manifest_path,
     manifest_sha256,
     signed_message,
@@ -57,6 +59,7 @@ def _env(tmp_path, card):
 def _sponsor(tmp_path, env, *extra, agent="CEO", pin="123456"):
     pin_file = tmp_path / "pin"
     pin_file.write_text(pin)
+    pin_file.chmod(0o600)
     args = ["sponsor", agent, "--type", "strategic", "--pin-file", str(pin_file)]
     return agents_cli.cli([*args, *extra], env)
 
@@ -207,6 +210,24 @@ def test_a_manifest_checks_only_within_its_dates(site, tmp_path):
         assert refused.value.reason == reason
 
 
+def test_a_sponsorship_lasts_at_most_the_maximum_days(site, tmp_path, capsys):
+    store, env, _ = site
+    assert MAX_DAYS == 366
+    assert _sponsor(tmp_path, env, "--days", str(MAX_DAYS + 1)) == 1
+    assert f"--days must be 1 to {MAX_DAYS}" in capsys.readouterr().err
+    assert _sponsor(tmp_path, env, "--days", str(MAX_DAYS)) == 0
+    manifest = _manifest(store)
+    start = _at(manifest["not_before"])
+    assert _at(manifest["not_after"]) - start == timedelta(days=MAX_DAYS)
+    check_agent(store, "CEO", now=start + timedelta(days=MAX_DAYS))
+    check_shape(manifest)
+    _window(manifest, MAX_DAYS + 1)
+    with pytest.raises(ManifestError) as refused:
+        check_shape(manifest)
+    assert refused.value.reason == "malformed"
+    assert f"by at most {MAX_DAYS} days" in str(refused.value)
+
+
 # -- the sponsor ------------------------------------------------------------------------
 
 
@@ -252,6 +273,15 @@ def test_a_wrong_pin_is_refused_and_recorded(site, tmp_path):
     assert entry["resource"] == "CEO" and entry["details"]["reason"]
 
 
+@pytest.mark.parametrize("days", ["0", "-1", "+5", " 5", "05", "1_0", "\u0665", "1.5"])
+def test_days_that_are_no_whole_number_are_not_parsed(site, days):
+    store, env, _ = site
+    with pytest.raises(SystemExit) as stopped:
+        agents_cli.cli(["sponsor", "CEO", "--type", "t", "--days", days], env)
+    assert stopped.value.code == 2
+    assert _entries(store) == []
+
+
 @pytest.mark.parametrize(
     ("args", "said"),
     [
@@ -259,7 +289,6 @@ def test_a_wrong_pin_is_refused_and_recorded(site, tmp_path):
         (["sponsor", "CEO", "--type", "t", "--tool", "*"], "'*' is not taken"),
         (["sponsor", "CEO", "--type", "t", "--tool", "a", "--tool", "a"], "twice"),
         (["sponsor", "CEO", "--type", "t", "--task-for", "../x"], "not an agent name"),
-        (["sponsor", "CEO", "--type", "t", "--days", "0"], "--days must be"),
         (["sponsor", "CEO", "--type", "t", "--days", "400"], "--days must be"),
         (["sponsor", "CEO", "--type", ""], "--type must be"),
     ],
@@ -416,7 +445,7 @@ def test_a_card_that_is_not_a_named_operator_cannot_sponsor(
     ]
 
 
-def test_a_key_or_certificate_the_kernel_no_longer_accepts_unsponsors(
+def test_a_key_or_certificate_the_kernel_does_not_accept_unsponsors(
     site, tmp_path, monkeypatch
 ):
     from core.kernel.data_plane import agent_manifest
@@ -457,3 +486,80 @@ def test_a_manifest_is_checked_again_before_it_is_filed(site, tmp_path, monkeypa
     assert _sponsor(tmp_path, env) == 1
     assert not manifest_path(store, "CEO").exists()
     assert _entries(store, "agent_sponsored") == []
+
+
+# -- a refusal before the card signs is recorded too ------------------------------------
+
+
+@pytest.mark.parametrize("pin_file", ["shared", "missing"])
+def test_a_pin_file_that_cannot_be_used_refuses_and_is_recorded(
+    site, tmp_path, capsys, pin_file
+):
+    store, env, _ = site
+    path = tmp_path / "pin"
+    if pin_file == "shared":
+        path.write_text("123456")
+        path.chmod(0o644)
+    args = ["sponsor", "CEO", "--type", "strategic", "--pin-file", str(path)]
+    assert agents_cli.cli(args, env) == 1
+    said = capsys.readouterr().err
+    assert ("can be read or changed by others" if pin_file == "shared" else
+            "cannot read") in said  # fmt: skip
+    assert not manifest_path(store, "CEO").exists()
+    [entry] = _entries(store, "agent_sponsor_refused")
+    assert (entry["resource"], entry["details"]) == ("CEO", {"reason": "no pin"})
+
+
+def test_a_sponsorship_that_fails_any_other_way_is_refused_and_recorded(
+    site, tmp_path, capsys, monkeypatch
+):
+    store, env, _ = site
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("the card tool went away")
+
+    monkeypatch.setattr(agents_cli.CardAuthenticator, "from_env", broken)
+    assert _sponsor(tmp_path, env) == 1
+    said = capsys.readouterr().err
+    assert "the sponsorship failed with RuntimeError" in said
+    assert "went away" not in said  # the error's text is not repeated
+    assert not manifest_path(store, "CEO").exists()
+    [entry] = _entries(store, "agent_sponsor_refused")
+    assert (entry["actor"], entry["resource"], entry["details"]) == (
+        "unknown", "CEO", {"reason": "error"}
+    )  # fmt: skip
+
+
+def test_two_replacements_at_once_keep_every_manifest_either_replaces(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    store = tmp_path / "sovereign"
+    folder = manifest_path(store, "CEO").parent
+    agents_cli._file(store, "CEO", b'{"v": 0}', replace=False)
+    real = agents_cli.os.replace
+    other = []
+
+    def replace(src, dst, *args, **kwargs):
+        if not other and str(dst).endswith("CEO.json"):
+            # Another sponsor replaces the same manifest now, and is given a
+            # second to do it inside this one's keep and replace.
+            other.append(
+                threading.Thread(
+                    target=agents_cli._file,
+                    args=(store, "CEO", b'{"v": "B"}', True),
+                )
+            )
+            other[0].start()
+            other[0].join(1)
+        return real(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(agents_cli.os, "replace", replace)
+    agents_cli._file(store, "CEO", b'{"v": "A"}', replace=True)
+    other[0].join(10)
+    assert not other[0].is_alive()
+    kept = sorted(p.read_bytes() for p in (folder / "superseded").iterdir())
+    last = manifest_path(store, "CEO").read_bytes()
+    # Whichever came second is in place, and the other two are kept.
+    assert sorted([*kept, last]) == [b'{"v": "A"}', b'{"v": "B"}', b'{"v": 0}']

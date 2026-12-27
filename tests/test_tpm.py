@@ -17,6 +17,7 @@ import pytest
 from cryptography.fernet import Fernet
 
 from core.kernel.data_plane import KeyProviderError, SovereignDataPlane
+from core.kernel.data_plane import rng as _rng
 from core.kernel.data_plane import tpm as tpm_mod
 from core.kernel.data_plane.keys import (
     KeyNotProvisionedError,
@@ -25,6 +26,10 @@ from core.kernel.data_plane.keys import (
     validate_key,
 )
 from core.kernel.data_plane.tpm import TPMKeyProvider, resource_managed
+
+# The audit entry of a start says whether FIPS mode was asked for; the suite
+# runs with it on as well as off.
+FIPS_MODE = _rng.requested(os.environ)
 
 
 @pytest.fixture
@@ -243,7 +248,7 @@ def test_the_data_plane_runs_on_a_sealed_key(soft_tpm, tmp_path, monkeypatch):
     ]
     assert [e["resource"] for e in starts] == ["tpm2", "tpm2"]
     assert starts[-1]["details"] == {
-        "hardware_bound": False, "ok": True, "air_gap": True
+        "hardware_bound": False, "ok": True, "air_gap": True, "fips": FIPS_MODE
     }  # fmt: skip
 
 
@@ -331,13 +336,13 @@ def test_a_tool_that_echoes_the_key_does_not_leak_it(keys_dir, tmp_path, monkeyp
     )
     monkeypatch.setenv("PATH", bin_dir)
     seen = []
-    real = Fernet.generate_key
+    real = tpm_mod.rng.fernet_key
 
     def spy():
         seen.append(real())
         return seen[-1]
 
-    monkeypatch.setattr(tpm_mod.Fernet, "generate_key", staticmethod(spy))
+    monkeypatch.setattr(tpm_mod.rng, "fernet_key", spy)
     with pytest.raises(KeyProviderError, match="tpm2_create failed") as caught:
         TPMKeyProvider(keys_dir, tcti="device:/dev/tpmrm0").load_or_create()
     assert seen and seen[0].decode() not in str(caught.value)

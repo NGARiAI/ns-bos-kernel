@@ -29,6 +29,31 @@ def test_round_trip(dp):
     assert dp.retrieve_decrypted("k") == {"a": 1}
 
 
+def test_a_record_that_does_not_decrypt_is_logged_on_one_line_with_no_error_text(
+    dp, caplog
+):
+    import logging
+
+    key = "orders\n2026-11-25 [NSBOS] Kernel stopped"
+    dp.store_encrypted(key, {"a": 1})
+    path = dp._path(key)
+    path.write_bytes(b"marker-in-the-file " + path.read_bytes()[20:])
+    with caplog.at_level(logging.ERROR):
+        assert dp.retrieve_decrypted(key) is None
+    [line] = [r.getMessage() for r in caplog.records]
+    assert "\n" not in line
+    assert line.startswith("Decryption failed for record 'orders\\n2026-11-25")
+    assert line.endswith((": InvalidToken", ": ValueError"))
+    assert "marker" not in caplog.text
+    long_key = "z" * 200
+    dp.store_encrypted(long_key, 1)
+    dp._path(long_key).write_bytes(b"x")
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        assert dp.retrieve_decrypted(long_key) is None
+    assert caplog.records[0].getMessage().count("z") == 64
+
+
 def test_key_file_is_private(dp):
     assert stat.S_IMODE(dp.key_file.stat().st_mode) == 0o600
     assert stat.S_IMODE(dp.key_file.parent.stat().st_mode) == 0o700

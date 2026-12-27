@@ -18,10 +18,10 @@ repos:
     rev: v4.6.0
     hooks:
       - id: trailing-whitespace
-        exclude: ^tests/vectors/
+        exclude: ^(tests/vectors/|packaging/console-ui/|ui/console/src/fonts/)
         stages: [pre-commit]
       - id: end-of-file-fixer
-        exclude: ^tests/vectors/
+        exclude: ^(tests/vectors/|packaging/console-ui/|ui/console/src/fonts/)
         stages: [pre-commit]
       - id: check-yaml
       - id: check-added-large-files

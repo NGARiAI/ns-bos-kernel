@@ -6,6 +6,7 @@ never carry a loopback call, and pull_model is refused."""
 import contextlib
 import http.server
 import inspect
+import os
 import socket
 import threading
 from pathlib import Path
@@ -14,6 +15,7 @@ import pytest
 import requests
 
 from core.kernel import inference
+from core.kernel.data_plane import rng as _rng
 from core.kernel.inference import (
     AirGapError,
     InferenceEngineManager,
@@ -23,6 +25,10 @@ from core.kernel.inference import (
     air_gap_enabled,
     loopback_problem,
 )
+
+# The audit entry of a start says whether FIPS mode was asked for; the suite
+# runs with it on as well as off.
+FIPS_MODE = _rng.requested(os.environ)
 
 REMOTE = "http://203.0.113.7:11434"
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -226,6 +232,77 @@ def test_the_manager_reports_the_setting(calls, monkeypatch, tmp_path):
     assert InferenceEngineManager().get_status()["air_gap"] is False
 
 
+ENGINES = [
+    ("OllamaInterface", "base_url", inference.InferenceEngine.OLLAMA, 11434),
+    ("LlamaCppInterface", "server_url", inference.InferenceEngine.LLAMA_CPP, 8080),
+    ("VLLMInterface", "base_url", inference.InferenceEngine.VLLM, 8000),
+]
+
+
+def _remote(monkeypatch, name, keyword, port, host="203.0.113.7"):
+    real = getattr(inference, name)
+    url = f"http://{host}:{port}"
+    monkeypatch.setattr(inference, name, lambda: real(**{keyword: url}))
+    return url
+
+
+@pytest.mark.parametrize(("name", "keyword", "kind", "port"), ENGINES)
+def test_an_engine_on_a_remote_address_is_refused_unused_and_recorded(
+    calls, monkeypatch, tmp_path, name, keyword, kind, port
+):
+    monkeypatch.setenv("NGARI_DATA_DIR", str(tmp_path))
+    url = _remote(monkeypatch, name, keyword, port)
+    manager = InferenceEngineManager()
+    assert kind not in manager.engines
+    assert manager.refused_endpoints == [url]
+    assert manager.get_status()["refused_endpoints"] == [url]
+    assert manager.get_status()["air_gap"] is True
+    assert [c for c in calls if "203.0.113.7" in c[1]] == []
+    others = {k for _n, _w, k, _p in ENGINES} - {kind}
+    assert set(manager.engines) == others
+
+
+def test_with_every_engine_remote_nothing_is_used_and_no_request_leaves(
+    calls, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("NGARI_DATA_DIR", str(tmp_path))
+    urls = [_remote(monkeypatch, n, k, p) for n, k, _kind, p in ENGINES]
+    manager = InferenceEngineManager()
+    assert manager.engines == {}
+    assert manager.refused_endpoints == urls
+    assert manager.get_status()["available_engines"] == []
+    with pytest.raises(RuntimeError, match="No available inference engine"):
+        manager.generate("m", "p")
+    assert calls == []
+
+
+@pytest.mark.parametrize(("name", "keyword", "kind", "port"), ENGINES)
+def test_a_remote_host_name_is_refused_by_the_manager_without_a_lookup(
+    calls, monkeypatch, tmp_path, name, keyword, kind, port
+):
+    monkeypatch.setenv("NGARI_DATA_DIR", str(tmp_path))
+    lookups = []
+    monkeypatch.setattr(
+        socket, "getaddrinfo", lambda host, *a, **k: lookups.append(host) or []
+    )
+    url = _remote(monkeypatch, name, keyword, port, host="inference.example.com")
+    manager = InferenceEngineManager()
+    assert kind not in manager.engines
+    assert manager.refused_endpoints == [url]
+    assert lookups == []
+
+
+def test_with_the_gap_off_a_remote_engine_is_used_and_nothing_is_refused(
+    calls, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("NGARI_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("NGARI_AIR_GAP", "0")
+    _remote(monkeypatch, "OllamaInterface", "base_url", 11434)
+    manager = InferenceEngineManager()
+    assert inference.InferenceEngine.OLLAMA in manager.engines
+    assert manager.refused_endpoints == []
+
+
 # -- no lookup, and no proxy for loopback ----------------------------------------------
 
 
@@ -330,9 +407,18 @@ def _plane(tmp_path):
 
 def test_the_start_entry_records_the_setting_and_stays_keyed(tmp_path, monkeypatch):
     plane = _plane(tmp_path)
-    [entry] = plane.get_audit_log(10)
-    assert entry["details"] == {"hardware_bound": False, "ok": True, "air_gap": True}
-    assert "mac" in entry and plane.verify_audit_integrity()
+    entry, marker = plane.get_audit_log(10)
+    assert [entry["action"], marker["action"]] == [
+        "key_provider",
+        "command_entries_keyed",
+    ]
+    assert entry["details"] == {
+        "hardware_bound": False,
+        "ok": True,
+        "air_gap": True,
+        "fips": FIPS_MODE,
+    }
+    assert "mac" in entry and "mac" in marker and plane.verify_audit_integrity()
     monkeypatch.setenv("NGARI_AIR_GAP", "0")
     second = [
         e for e in _plane(tmp_path).get_audit_log(10) if e["action"] == "key_provider"

@@ -84,9 +84,15 @@ it; then that `SHA256SUMS` lists exactly the wheel, source tarball and SBOM
 of one version, that the directory holds those, `SHA256SUMS` and
 `SHA256SUMS.sig` and nothing else, and that each file matches its line. It
 prints the key's fingerprint; compare it with the published one. It needs
-`ssh-keygen` (package `openssh-client`) and no network, so it works on an
-air-gapped machine. Run a copy of `release.py` you already trust, not the
-one inside the tarball being checked. Exit status 0 means verified, 1 not.
+`ssh-keygen` (package `openssh-client`) in `/usr/bin` or `/bin`, the only
+places it looks, and no network, so it works on an air-gapped machine. The
+lookup is fixed on purpose, so that a file named `ssh-keygen` in the current
+directory or elsewhere on `PATH` does not run, and it has no setting. Where
+the system keeps `ssh-keygen` elsewhere (NixOS, Guix, a build under
+`/usr/local`), link the one you trust into `/usr/bin` as root:
+`ln -s /full/path/to/ssh-keygen /usr/bin/ssh-keygen`. Run a copy of
+`release.py` you already trust, not the one inside the tarball being
+checked. Exit status 0 means verified, 1 not.
 
 Without the script, the same checks by hand, from the directory that holds
 `vX.Y.Z/`. `KEY` is the release public key you got from the maintainer,
@@ -109,6 +115,17 @@ With network access, the attestation also ties each file to the workflow
 run and commit that built it:
 
     gh attestation verify ns_bos-X.Y.Z-py3-none-any.whl --repo OWNER/REPO
+
+## Install without a network
+
+`make offline-kit RELEASE_DIR=vX.Y.Z KEY=ngari-release.pub` verifies a
+downloaded release and turns it into a kit that installs on a machine with no
+network: the release's wheel, the dependencies of its lock as wheels, and the
+release files with `SHA256SUMS.sig`. On the target, `release.py verify` runs
+from a copy that did not travel with the kit, with the release public key
+from the maintainer, and the installer is taken from the source tarball that
+the signature covers. The steps, and what each one authenticates, are in
+`docs/OFFLINE_INSTALL.md`.
 
 ## Rebuild and compare
 

@@ -79,7 +79,8 @@ def _files(store):
 
 def _cli(tmp_path, *args, **env):
     return keys_cli.cli(
-        ["pin-operator", *args], {"NGARI_DATA_DIR": str(tmp_path / "data"), **env}
+        ["pin-operator", "--without-card", *args],
+        {"NGARI_DATA_DIR": str(tmp_path / "data"), **env},
     )
 
 
@@ -111,8 +112,15 @@ def test_pinning_writes_the_certificate_and_the_named_operator(tmp_path, capsys)
         "local",
         "jdoe",
     )
-    assert entry["details"] == {"name": "Jane Q. Doe", "fingerprint": _fp(cert)}
-    assert "mac" not in entry  # recorded without reading the key
+    assert entry["details"] == {
+        "name": "Jane Q. Doe",
+        "fingerprint": _fp(cert),
+        "possession": "not checked",
+    }
+    from core.kernel.data_plane import _entry_mac, state
+
+    audit = state.audit_key((store / "keys" / "master.key").read_bytes())
+    assert entry["mac"] == _entry_mac(audit, entry)  # keyed, as the kernel writes
 
 
 def test_the_name_given_replaces_the_common_name(tmp_path):
@@ -254,13 +262,16 @@ def test_a_der_certificate_is_taken(tmp_path):
     assert (store / "operators" / "jdoe.pem").read_bytes() == _pem(cert)
 
 
-def test_an_audit_log_that_cannot_be_written_is_reported(tmp_path, capsys):
-    store = _store(tmp_path)
-    (store / "audit").mkdir()
-    (store / "audit" / "sovereign_audit.log").mkdir()  # a directory, not a file
+def test_an_audit_log_that_cannot_be_written_is_reported(tmp_path, capsys, monkeypatch):
+    _store(tmp_path)
+
+    def refuse(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(keys_cli, "append_audit", refuse)
     path = _write(tmp_path, _cert())
     assert _cli(tmp_path, "--cert", str(path), "--user", "jdoe") == 1
-    assert "operator pinned, but the audit entry could not be written" in (
+    assert "operator not pinned: the audit entry could not be written" in (
         capsys.readouterr().err
     )
 
@@ -380,8 +391,10 @@ def _env(tmp_path, card):
 def _export(tmp_path, env, pin_text="123456"):
     pin = tmp_path / "pin"
     pin.write_text(pin_text)
+    pin.chmod(0o600)
     secret = tmp_path / "pass"
     secret.write_bytes(b"correct horse battery staple")
+    secret.chmod(0o600)
     out = tmp_path / "bundle.json"
     args = ["export-recovery", "--out", str(out), "--passphrase-file", str(secret),
             "--pin-file", str(pin)]  # fmt: skip
@@ -396,7 +409,11 @@ def test_the_gate_records_the_named_operator_as_the_actor(soft_card, tmp_path, c
     path = _write(tmp_path, cert)
     # The first operator is pinned with the gate on but no card to sign for it.
     assert (
-        keys_cli.cli(["pin-operator", "--cert", str(path), "--user", "jdoe"], env) == 0
+        keys_cli.cli(
+            ["pin-operator", "--without-card", "--cert", str(path), "--user", "jdoe"],
+            env,
+        )
+        == 0
     )
     code, out = _export(tmp_path, env)
     assert code == 0 and out.exists()
@@ -453,20 +470,24 @@ def test_pinning_a_second_operator_is_gated(soft_card, tmp_path, monkeypatch, ca
     first = soft_card.issue()
     env = _env(tmp_path, soft_card)
     assert keys_cli.cli(
-        ["pin-operator", "--cert", str(_write(tmp_path, first)), "--user", "jdoe"], env
+        ["pin-operator", "--without-card", "--cert", str(_write(tmp_path, first)), "--user", "jdoe"], env
     ) == 0  # fmt: skip
     second = _write(tmp_path, _cert("John Roe"), "second.pem")
     monkeypatch.setattr(keys_cli.sys.stdin, "isatty", lambda: False, raising=False)
     assert (
-        keys_cli.cli(["pin-operator", "--cert", str(second), "--user", "jroe"], env)
+        keys_cli.cli(
+            ["pin-operator", "--without-card", "--cert", str(second), "--user", "jroe"],
+            env,
+        )
         == 1
     )
     assert "no terminal" in capsys.readouterr().err
     assert _files(store) == ["jdoe.json", "jdoe.pem"]
     pin = tmp_path / "pin"
     pin.write_text("123456")
+    pin.chmod(0o600)
     assert keys_cli.cli(
-        ["pin-operator", "--cert", str(second), "--user", "jroe", "--pin-file", str(pin)],
+        ["pin-operator", "--without-card", "--cert", str(second), "--user", "jroe", "--pin-file", str(pin)],
         env,
     ) == 0  # fmt: skip
     entries = _entries(store)
@@ -491,9 +512,9 @@ def test_an_application_can_see_whose_card_is_in_the_reader(
     calls = []
     real = CardAuthenticator._tool
 
-    def watch(self, work, *args, pin=None, fingerprint="unknown"):
+    def watch(self, work, *args, pin=None, fingerprint="unknown", **kw):
         calls.append(pin)
-        return real(self, work, *args, pin=pin, fingerprint=fingerprint)
+        return real(self, work, *args, pin=pin, fingerprint=fingerprint, **kw)
 
     monkeypatch.setattr(CardAuthenticator, "_tool", watch)
     unpinned = auth.presented()
@@ -581,6 +602,7 @@ def test_a_reissued_card_carries_the_person(tmp_path, capsys):
     pinned = [e for e in _entries(store) if e["action"] == "operator_pinned"]
     assert pinned[2]["details"] == {
         "name": "Jane Q. Doe", "fingerprint": _fp(third), "replaces": "jdoe2", "person": "jdoe",
+        "possession": "not checked",
     }  # fmt: skip
     assert "replaces" not in pinned[0]["details"]
 
@@ -657,6 +679,7 @@ def test_signatures_from_both_cards_are_one_person(soft_card, tmp_path):
     record.write_text("r\n")
     pin = tmp_path / "pin"
     pin.write_text("123456")
+    pin.chmod(0o600)
     env = {
         "NGARI_PKCS11_MODULE": soft_card.module,
         "NGARI_PKCS11_TOKEN": soft_card.token,

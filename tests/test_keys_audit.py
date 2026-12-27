@@ -136,7 +136,7 @@ def test_the_kernel_still_verifies_the_chain_after_key_commands(
     plane = SovereignDataPlane(str(store))
     assert plane.verify_audit_integrity()
     assert [e["action"] for e in plane.get_audit_log(10)] == [
-        "key_migrated", "recovery_exported", "key_provider"
+        "key_migrated", "recovery_exported", "key_provider", "command_entries_keyed"
     ]  # fmt: skip
 
 
@@ -212,3 +212,18 @@ def test_a_sealed_file_that_unseals_is_still_the_key_and_a_difference_still_stop
     (store / "keys" / "master.key").write_bytes(Fernet.generate_key())
     with pytest.raises(MigrationError, match="hold different keys"):
         export_recovery(store, {"NGARI_TPM_TCTI": soft_tpm}, tmp_path / "c.json", PASS)
+
+
+def test_a_board_swap_export_is_not_stopped_by_one_record_no_key_opens(
+    soft_tpm, other_tpm, tmp_path
+):
+    store, key = _board_swapped_store(tmp_path, soft_tpm)
+    (store / "encrypted" / "0.enc").write_bytes(
+        Fernet(Fernet.generate_key()).encrypt(b"x")
+    )  # sorts first
+    out = tmp_path / "bundle.json"
+    lines = export_recovery(store, {"NGARI_TPM_TCTI": other_tpm}, out, PASS)
+    assert "so the key is master.key, which decrypts a.enc" in lines[0]
+    from core.kernel.data_plane.recovery import unwrap
+
+    assert unwrap(out.read_bytes(), PASS) == key

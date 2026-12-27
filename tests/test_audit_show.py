@@ -4,6 +4,7 @@ exactly those bytes has passed."""
 
 import datetime
 import json
+import os
 import threading
 from pathlib import Path
 
@@ -16,13 +17,18 @@ from core.kernel.data_plane import (
     audit_key,
     checked_copy,
 )
+from core.kernel.data_plane import rng as _rng
+
+# The audit entry of a start says whether FIPS mode was asked for; the suite
+# runs with it on as well as off.
+FIPS_MODE = _rng.requested(os.environ)
 
 
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     monkeypatch.setenv("NGARI_KEY_PROVIDER", "file")
     root = tmp_path / "data" / "sovereign"
-    plane = SovereignDataPlane(str(root))  # key_provider
+    plane = SovereignDataPlane(str(root))  # key_provider, command_entries_keyed
     plane.store_encrypted("report", b"x")  # store_encrypted
     plane.record("agent_registered", "kernel", "a1", {"name": "CEO agent", "type": "x"})
     return root
@@ -44,15 +50,20 @@ def test_a_verified_log_is_shown_in_readable_form(store, capsys):
     code, out, err = _show(store, capsys)
     assert code == 0 and err == ""
     entries = [json.loads(x) for x in _log(store).read_text().splitlines()]
-    assert out[0] == "audit log verified: 3 entries; 3 shown"
+    assert out[0] == "audit log verified: 4 entries; 4 shown"
     assert out[1:] == [
         (
             f"1  {entries[0]['timestamp']}  key_provider  system  file  air_gap=true "
-            "hardware_bound=false ok=true"
+            f"fips={str(FIPS_MODE).lower()} hardware_bound=false ok=true"
         ),
-        f"2  {entries[1]['timestamp']}  store_encrypted  system  report  size=100",
         (
-            f"3  {entries[2]['timestamp']}  agent_registered  kernel  a1  "
+            f"2  {entries[1]['timestamp']}  command_entries_keyed  system  audit  "
+            'actions=["operator_card_checked", "operator_pinned", '
+            '"operator_reactivated", "roles_changed"] card_proofs=true'
+        ),
+        f"3  {entries[2]['timestamp']}  store_encrypted  system  report  size=100",
+        (
+            f"4  {entries[3]['timestamp']}  agent_registered  kernel  a1  "
             'name="CEO agent" type=x'
         ),
     ]
@@ -107,8 +118,8 @@ def test_a_details_key_cannot_add_a_line(store, capsys):
         "agent_registered", "kernel", "a2", {fake: "y"}
     )
     code, out, _ = _show(store, capsys)
-    assert code == 0 and out[0] == "audit log verified: 5 entries; 5 shown"
-    assert len(out) == 6
+    assert code == 0 and out[0] == "audit log verified: 6 entries; 6 shown"
+    assert len(out) == 7
 
 
 def test_an_entry_that_is_not_utf_8_text_is_shown_on_a_strict_terminal(store):
@@ -132,15 +143,15 @@ def test_an_entry_that_is_not_utf_8_text_is_shown_on_a_strict_terminal(store):
 
 def test_filters_by_action_and_actor(store, capsys):
     _, out, _ = _show(store, capsys, "--action", "store_encrypted")
-    assert out[0].endswith("; 1 shown") and out[1].startswith("2  ")
+    assert out[0].endswith("; 1 shown") and out[1].startswith("3  ")
     _, out, _ = _show(
         store, capsys, "--action", "store_encrypted", "--action", "key_provider"
     )
-    assert [line.split()[0] for line in out[1:]] == ["1", "2"]
+    assert [line.split()[0] for line in out[1:]] == ["1", "3"]
     _, out, _ = _show(store, capsys, "--actor", "kernel")
-    assert [line.split()[0] for line in out[1:]] == ["3"]
+    assert [line.split()[0] for line in out[1:]] == ["4"]
     _, out, _ = _show(store, capsys, "--actor", "nobody")
-    assert out == ["audit log verified: 3 entries; 0 shown"]
+    assert out == ["audit log verified: 4 entries; 0 shown"]
 
 
 def _restamp(store, stamps):
@@ -161,27 +172,27 @@ def _restamp(store, stamps):
 
 
 def test_filters_by_date_and_time(store, capsys):
-    _restamp(store, ["2026-10-29T23:59:59+00:00", "2026-10-30T12:00:00+00:00",
-                     "2026-10-31T00:00:00+00:00"])  # fmt: skip
+    _restamp(store, ["2026-10-29T23:59:59+00:00", "2026-10-29T23:59:59+00:00",
+                     "2026-10-30T12:00:00+00:00", "2026-10-31T00:00:00+00:00"])  # fmt: skip
     _, out, _ = _show(store, capsys, "--since", "2026-10-30")
-    assert [x.split()[0] for x in out[1:]] == ["2", "3"]
+    assert [x.split()[0] for x in out[1:]] == ["3", "4"]
     _, out, _ = _show(store, capsys, "--until", "2026-10-30")  # the whole day
-    assert [x.split()[0] for x in out[1:]] == ["1", "2"]
+    assert [x.split()[0] for x in out[1:]] == ["1", "2", "3"]
     _, out, _ = _show(store, capsys, "--since", "2026-10-30", "--until", "2026-10-30")
-    assert [x.split()[0] for x in out[1:]] == ["2"]
-    _, out, _ = _show(store, capsys, "--since", "2026-10-30T12:00:01Z")
     assert [x.split()[0] for x in out[1:]] == ["3"]
+    _, out, _ = _show(store, capsys, "--since", "2026-10-30T12:00:01Z")
+    assert [x.split()[0] for x in out[1:]] == ["4"]
     _, out, _ = _show(
         store, capsys, "--until", "2026-10-30T12:00:00"
     )  # a time: before it
-    assert [x.split()[0] for x in out[1:]] == ["1"]
+    assert [x.split()[0] for x in out[1:]] == ["1", "2"]
 
 
 def test_the_last_day_of_the_calendar_is_a_date_like_any(store, capsys):
     code, out, _ = _show(store, capsys, "--until", "9999-12-31")
-    assert code == 0 and out[0] == "audit log verified: 3 entries; 3 shown"
+    assert code == 0 and out[0] == "audit log verified: 4 entries; 4 shown"
     code, out, _ = _show(store, capsys, "--since", "9999-12-31")
-    assert code == 0 and out == ["audit log verified: 3 entries; 0 shown"]
+    assert code == 0 and out == ["audit log verified: 4 entries; 0 shown"]
 
 
 class _Py310Datetime(datetime.datetime):
@@ -195,13 +206,13 @@ class _Py310Datetime(datetime.datetime):
 
 
 def test_a_utc_z_time_works_on_python_3_10_too(store, capsys, monkeypatch):
-    _restamp(store, ["2026-10-29T23:59:59Z", "2026-10-30T12:00:00+00:00",
-                     "2026-10-31T00:00:00z"])  # fmt: skip
+    _restamp(store, ["2026-10-29T23:59:59Z", "2026-10-29T23:59:59Z",
+                     "2026-10-30T12:00:00+00:00", "2026-10-31T00:00:00z"])  # fmt: skip
     monkeypatch.setattr(audit_cli, "datetime", _Py310Datetime)
     _, out, _ = _show(store, capsys, "--since", "2026-10-30T12:00:01Z")
-    assert [x.split()[0] for x in out[1:]] == ["3"]
+    assert [x.split()[0] for x in out[1:]] == ["4"]
     _, out, _ = _show(store, capsys, "--until", "2026-10-30T12:00:00Z")
-    assert [x.split()[0] for x in out[1:]] == ["1"]
+    assert [x.split()[0] for x in out[1:]] == ["1", "2"]
 
 
 def test_an_entry_with_no_readable_time_is_left_out_of_a_date_filter():
@@ -215,7 +226,10 @@ def test_an_entry_with_no_readable_time_is_left_out_of_a_date_filter():
     assert (out, shown, total) == ([], 0, 2)
 
 
-@pytest.mark.parametrize("value", ["31/10/2026", "2026-13-01", "soon"])
+@pytest.mark.parametrize(
+    "value",
+    ["31/10/2026", "2026-13-01", "soon", "2026-10-31T00:00:00ZZ", "2026-10-31Z"],
+)
 def test_a_bad_date_is_refused(store, capsys, value):
     env = {"NGARI_DATA_DIR": str(store.parent), "NGARI_KEY_PROVIDER": "file"}
     with pytest.raises(SystemExit) as caught:
@@ -246,17 +260,17 @@ def test_unverified_shows_it_under_a_warning_and_still_exits_1(store, capsys):
     code, out, _ = _show(store, capsys, "--unverified")
     assert code == 1
     assert out[0] == "NOT VERIFIED: entry 2 does not match its hash"
-    assert [x.split("  ")[0] for x in out[1:]] == ["1", "2", "3", "4", "5"]
+    assert [x.split("  ")[0] for x in out[1:]] == ["1", "2", "3", "4", "5", "6"]
     assert "  edited  " in out[2]  # entries after the problem are shown too
-    assert out[4:] == ["4  unreadable line", "5  unreadable line"]
+    assert out[5:] == ["5  unreadable line", "6  unreadable line"]
 
 
 def test_blank_lines_do_not_shift_the_numbers(store, capsys):
     lines = _log(store).read_text().splitlines()
     _log(store).write_text(lines[0] + "\n\n" + "\n".join(lines[1:]) + "\n  \n")
     code, out, _ = _show(store, capsys)
-    assert code == 0 and out[0] == "audit log verified: 3 entries; 3 shown"
-    assert [x.split()[0] for x in out[1:]] == ["1", "2", "3"]
+    assert code == 0 and out[0] == "audit log verified: 4 entries; 4 shown"
+    assert [x.split()[0] for x in out[1:]] == ["1", "2", "3", "4"]
 
 
 def test_a_line_the_check_finds_unreadable_is_shown_as_one(store, capsys):
@@ -266,7 +280,7 @@ def test_a_line_the_check_finds_unreadable_is_shown_as_one(store, capsys):
     code, out, _ = _show(store, capsys, "--unverified")
     assert code == 1 and out[0] == "NOT VERIFIED: unreadable entry"
     assert out[2] == "2  unreadable line"
-    assert [x.split("  ")[0] for x in out[1:]] == ["1", "2", "3", "4"]
+    assert [x.split("  ")[0] for x in out[1:]] == ["1", "2", "3", "4", "5"]
 
 
 def test_history_from_before_the_key_must_be_vouched_for(tmp_path, capsys, monkeypatch):
@@ -298,9 +312,9 @@ def test_a_line_that_says_more_than_was_hashed_does_not_verify(store, capsys, re
     from core.kernel.data_plane import check_audit_chain
 
     lines = _log(store).read_bytes().splitlines(keepends=True)
-    text = lines[2].decode().rstrip("\n")
+    text = lines[3].decode().rstrip("\n")
     changed = rewrite(text)
-    lines[2] = changed if isinstance(changed, bytes) else changed.encode() + b"\n"
+    lines[3] = changed if isinstance(changed, bytes) else changed.encode() + b"\n"
     _log(store).write_bytes(b"".join(lines))
     key = audit_key((store / "keys" / "master.key").read_bytes())
     assert check_audit_chain(_log(store), key) == "unreadable entry"
@@ -314,12 +328,12 @@ def test_an_anchor_is_checked_first(store, capsys, tmp_path):
     anchor = tmp_path / "anchor.json"
     anchor.write_text(json.dumps(audit_anchor(_log(store))))
     code, out, _ = _show(store, capsys, "--anchor", str(anchor))
-    assert code == 0 and out[0].endswith("3 entries and matches the anchor; 3 shown")
+    assert code == 0 and out[0].endswith("4 entries and matches the anchor; 4 shown")
     lines = _log(store).read_text().splitlines()
-    _log(store).write_text("\n".join(lines[:2]) + "\n")  # the tail removed
+    _log(store).write_text("\n".join(lines[:3]) + "\n")  # the tail removed
     code, out, err = _show(store, capsys, "--anchor", str(anchor))
     assert code == 1 and out == []
-    assert "log has 2 entries, the anchor recorded 3" in err
+    assert "log has 3 entries, the anchor recorded 4" in err
 
 
 def test_no_log_yet_shows_nothing(tmp_path, capsys, monkeypatch):
@@ -356,8 +370,8 @@ def test_the_copy_is_what_was_checked_and_holds_no_lock(store):
         assert done.wait(5), "an append waited for the copy's reader"
         worker.join()
         shown = copy.read().decode().splitlines()
-    assert len(shown) == 3  # the entry appended after the check is not in it
-    assert len(_log(store).read_text().splitlines()) == 4
+    assert len(shown) == 4  # the entry appended after the check is not in it
+    assert len(_log(store).read_text().splitlines()) == 5
     assert sorted(p.name for p in (store / "audit").iterdir()) == [
         "sovereign_audit.log"
     ]
@@ -383,7 +397,7 @@ def test_bytes_written_after_a_passing_check_are_not_shown(store, capsys, monkey
 
     monkeypatch.setattr(data_plane, "_check_entries", check_then_append_unlocked)
     code, out, _ = _show(store, capsys)
-    assert code == 0 and out[0] == "audit log verified: 3 entries; 3 shown"
+    assert code == 0 and out[0] == "audit log verified: 4 entries; 4 shown"
     assert not any("qa_lead" in line for line in out)
 
 
@@ -428,7 +442,7 @@ def test_the_command_line_reaches_show(store, capsys, monkeypatch):
     with pytest.raises(SystemExit) as caught:
         kernel_mod.main(["audit", "show", "--action", "key_provider"])
     assert caught.value.code == 0
-    assert capsys.readouterr().out.startswith("audit log verified: 3 entries; 1 shown")
+    assert capsys.readouterr().out.startswith("audit log verified: 4 entries; 1 shown")
 
 
 def test_the_doc_shows_the_command():

@@ -11,6 +11,17 @@ KERNEL = ROOT / "core" / "kernel"
 THREAT = (ROOT / "THREAT_MODEL.md").read_text()
 README = (ROOT / "README.md").read_text()
 
+_DOC_ROW = re.compile(
+    r"^\| (?:`(?P<plain>[^`]+)`|\[`(?P<label>[^`]+)`\]\((?P=label)\)) \|",
+    re.MULTILINE,
+)
+
+
+def _doc_rows(text):
+    """Paths in a README documentation table: `path` or [`path`](path)."""
+    return [m["plain"] or m["label"] for m in _DOC_ROW.finditer(text)]
+
+
 QUOTED = {
     "THREAT_MODEL.md": [
         "| Agent registry, tasks and messages | Medium | `agents/`, plaintext by default; encrypted with `NGARI_ENCRYPT_STATE=1` |",
@@ -21,7 +32,8 @@ QUOTED = {
         "`scripts/sbom.py --verify-requirements`\n  fails CI",
         "CI runs `pip-audit` and `bandit`",
         "**Verification**: `tests/test_sandbox.py`",
-        "The kernel does not yet refuse an agent without a manifest",
+        "The kernel registers an agent only when its manifest checks, records what\n  an agent does under the agent and its sponsor",
+        "An agent is named by its caller, not authenticated, and a tool is\n  checked only when the application's dispatcher asks.",
     ],
     "README.md": [
         "**Auditable**: every kernel action is recorded in a keyed, hash-chained audit log",
@@ -46,9 +58,7 @@ def test_every_quoted_claim_is_still_in_its_document():
 
 
 def test_every_document_in_docs_is_listed_in_the_readme_and_every_listed_one_exists():
-    listed = re.findall(
-        r"^\| `([^`]+)` \|", README.split("## Documentation", 1)[1], re.MULTILINE
-    )
+    listed = _doc_rows(README.split("## Documentation", 1)[1])
     assert all((ROOT / name).exists() for name in listed), listed
     on_disk = {f"docs/{p.name}" for p in (ROOT / "docs").glob("*.md")}
     assert on_disk <= set(listed)

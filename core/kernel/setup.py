@@ -5,7 +5,7 @@ with open("README.md", "r", encoding="utf-8") as fh:
 
 setup(
     name="ns-bos",
-    version="0.2.0",
+    version="0.3.0",
     author="Bison Venture Partners LLC dba NGARI",
     author_email="support@ngari.ai",
     description="NGARi Sovereign Business Operating System - Open Source Kernel",
@@ -39,9 +39,11 @@ setup(
         "core.kernel",
         "core.kernel.agent_runtime",
         "core.kernel.data_plane",
+        "core.kernel.gateway",
         "core.kernel.generative_ui",
         "core.kernel.hal",
         "core.kernel.inference",
+        "core.kernel.intake",
         "core.kernel.network_sync",
         "core.kernel.sandbox",
     ],
