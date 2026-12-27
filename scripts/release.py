@@ -1,13 +1,22 @@
 """Release tooling for the NS-BOS kernel.
 
+    python scripts/release.py set-version X.Y.Z
     python scripts/release.py check [--tag vX.Y.Z]
     python scripts/release.py notes [--tag vX.Y.Z]
     python scripts/release.py build [--outdir dist] [--allow-dirty]
     python scripts/release.py repro
     python scripts/release.py verify --dir DIR --key ngari-release.pub [--version X.Y.Z]
 
+``set-version`` writes one version to every place that states it: VERSION in
+core/kernel/__init__.py, version in core/kernel/setup.py and the version text
+(``id="version"``) of docs/assets/banner-dark.svg and banner-light.svg, as
+``v`` plus the version. It changes nothing else in those files, and changes
+nothing at all when a version is not found exactly once. CHANGELOG.md is
+edited by hand.
+
 ``check`` fails unless the version in core/kernel/__init__.py, the version in
-core/kernel/setup.py and a CHANGELOG.md heading agree, and, when --tag is
+core/kernel/setup.py, the version text of both banners and a CHANGELOG.md
+heading agree, and, when --tag is
 given, unless the tag is exactly ``v`` plus that version. A version is
 MAJOR.MINOR.PATCH with an optional a, b or rc suffix (1.2.3, 1.2.3rc1).
 setuptools rewrites 1.2.3-rc1 to 1.2.3rc1 inside the wheel, so the hyphen
@@ -49,10 +58,15 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 INIT = REPO_ROOT / "core" / "kernel" / "__init__.py"
 SETUP = REPO_ROOT / "core" / "kernel" / "setup.py"
 CHANGELOG = REPO_ROOT / "CHANGELOG.md"
+BANNERS = (
+    REPO_ROOT / "docs" / "assets" / "banner-dark.svg",
+    REPO_ROOT / "docs" / "assets" / "banner-light.svg",
+)
 SBOM_SCRIPT = REPO_ROOT / "scripts" / "sbom.py"
 
 _INIT_VERSION = re.compile(r'^VERSION\s*=\s*"([^"]+)"', re.MULTILINE)
 _SETUP_VERSION = re.compile(r'^\s*version\s*=\s*"([^"]+)"', re.MULTILINE)
+_BANNER_VERSION = re.compile(r'<text\b[^>]*\bid="version"[^>]*>([^<]*)</text>')
 _VERSION_FORMAT = re.compile(r"^\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?$")
 
 # Release signatures: ssh-keygen -Y sign -f KEY -n ngari-release SHA256SUMS
@@ -98,6 +112,18 @@ def _find(pattern: re.Pattern, path: Path, label: str) -> str:
     return match.group(1)
 
 
+def _banner_label(path: Path) -> str:
+    return f"docs/assets/{path.name}"
+
+
+def _the_one(pattern: re.Pattern, text: str, label: str) -> re.Match:
+    """The only match of pattern in text, or ReleaseError."""
+    found = list(pattern.finditer(text))
+    if len(found) != 1:
+        raise ReleaseError(f"{label}: expected one version, found {len(found)}")
+    return found[0]
+
+
 def check(tag: str | None = None) -> str:
     """Return the release version, or raise ReleaseError if sources disagree."""
     in_init = _find(_INIT_VERSION, INIT, "core/kernel/__init__.py")
@@ -113,6 +139,15 @@ def check(tag: str | None = None) -> str:
             f"{version!r} is not MAJOR.MINOR.PATCH with an optional a, b or rc "
             "suffix such as 0.2.0rc1"
         )
+    for banner in BANNERS:
+        shown = _the_one(
+            _BANNER_VERSION, banner.read_text(encoding="utf-8"), _banner_label(banner)
+        ).group(1)
+        if shown != f"v{version}":
+            raise ReleaseError(
+                f"{_banner_label(banner)} shows {shown!r}, not v{version}; "
+                f"run scripts/release.py set-version {version}"
+            )
     if not _heading(version).search(CHANGELOG.read_text(encoding="utf-8")):
         raise ReleaseError(f"CHANGELOG.md has no '## [{version}]' section")
     if tag is not None and tag != f"v{version}":
@@ -120,6 +155,34 @@ def check(tag: str | None = None) -> str:
             f"tag {tag!r} does not match version {version} (want v{version})"
         )
     return version
+
+
+def set_version(version: str) -> list[Path]:
+    """Write version to every version source and return the files written.
+
+    Only the version text changes. Every source is read and matched before
+    any file is written, so a missing or repeated version leaves all as they
+    were."""
+    if not _VERSION_FORMAT.match(version):
+        raise ReleaseError(
+            f"{version!r} is not MAJOR.MINOR.PATCH with an optional a, b or rc "
+            "suffix such as 0.2.0rc1"
+        )
+    sources = [
+        (INIT, _INIT_VERSION, "core/kernel/__init__.py", version),
+        (SETUP, _SETUP_VERSION, "core/kernel/setup.py", version),
+    ] + [(b, _BANNER_VERSION, _banner_label(b), f"v{version}") for b in BANNERS]
+    updated = []
+    for path, pattern, label, value in sources:
+        try:
+            raw = path.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ReleaseError(f"cannot read {label}: {exc}") from None
+        start, end = _the_one(pattern, raw, label).span(1)
+        updated.append((path, (raw[:start] + value + raw[end:]).encode("utf-8")))
+    for path, data in updated:
+        path.write_bytes(data)
+    return [path for path, _ in updated]
 
 
 def changelog_section(version: str) -> str:
@@ -407,6 +470,10 @@ def verify_release(directory: Path, key: Path, version: str | None = None) -> li
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
+    p_set = sub.add_parser(
+        "set-version", help="write a version to the package files and the banners"
+    )
+    p_set.add_argument("version", help="the new version, e.g. 0.3.1")
     p_check = sub.add_parser("check", help="verify version sources agree")
     p_check.add_argument("--tag", help="release tag to match, e.g. v0.1.0")
     p_build = sub.add_parser("build", help="build wheel, tarball, SBOM and checksums")
@@ -430,7 +497,10 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     try:
-        if args.cmd == "check":
+        if args.cmd == "set-version":
+            for path in set_version(args.version):
+                print(f"set {args.version} in {path.relative_to(REPO_ROOT)}")
+        elif args.cmd == "check":
             print(f"version {check(args.tag)} ok")
         elif args.cmd == "notes":
             print(changelog_section(check(args.tag)))

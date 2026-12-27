@@ -48,6 +48,14 @@ def test_changelog_section_is_required(tmp_path, monkeypatch):
         release.check()
 
 
+def _banner(shown):
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg">\n'
+        '<text id="version" x="1" y="2" font-size="12">' + shown + "</text>\n"
+        '<text x="3" y="4">v1.1.1</text>\n</svg>\n'
+    )
+
+
 def _declare_version(tmp_path, monkeypatch, version):
     init = tmp_path / "__init__.py"
     init.write_text(f'VERSION = "{version}"\n', encoding="utf-8")
@@ -55,9 +63,15 @@ def _declare_version(tmp_path, monkeypatch, version):
     setup.write_text(f'    version="{version}",\n', encoding="utf-8")
     changelog = tmp_path / "CHANGELOG.md"
     changelog.write_text(f"## [{version}] - 2026-01-01\n\n- x\n", encoding="utf-8")
+    banners = []
+    for name in ("banner-dark.svg", "banner-light.svg"):
+        banner = tmp_path / name
+        banner.write_text(_banner(f"v{version}"), encoding="utf-8")
+        banners.append(banner)
     monkeypatch.setattr(release, "INIT", init)
     monkeypatch.setattr(release, "SETUP", setup)
     monkeypatch.setattr(release, "CHANGELOG", changelog)
+    monkeypatch.setattr(release, "BANNERS", tuple(banners))
 
 
 @pytest.mark.parametrize(
@@ -75,6 +89,98 @@ def test_versions_that_setuptools_rewrites_are_rejected(tmp_path, monkeypatch, v
     _declare_version(tmp_path, monkeypatch, version)
     with pytest.raises(release.ReleaseError, match="MAJOR.MINOR.PATCH"):
         release.check()
+
+
+def test_a_stale_banner_fails_the_check(tmp_path, monkeypatch):
+    _declare_version(tmp_path, monkeypatch, "1.2.3")
+    stale = release.BANNERS[1]
+    stale.write_text(_banner("v1.2.2"), encoding="utf-8")
+    with pytest.raises(release.ReleaseError, match=r"banner-light\.svg.*v1\.2\.2"):
+        release.check("v1.2.3")
+
+
+def test_a_banner_without_one_version_text_fails_the_check(tmp_path, monkeypatch):
+    _declare_version(tmp_path, monkeypatch, "1.2.3")
+    banner = release.BANNERS[0]
+    banner.write_text("<svg/>\n", encoding="utf-8")
+    with pytest.raises(release.ReleaseError, match="banner-dark.svg"):
+        release.check()
+    twice = _banner("v1.2.3").replace("</svg>", _banner("v1.2.3").split("\n")[1])
+    banner.write_text(twice, encoding="utf-8")
+    with pytest.raises(release.ReleaseError, match="found 2"):
+        release.check()
+
+
+REAL_SOURCES = (release.INIT, release.SETUP, *release.BANNERS)
+
+
+def _tree(tmp_path, monkeypatch):
+    """A fresh copy of the four version sources, with release pointed at it."""
+    tree = tmp_path / "tree"
+    shutil.rmtree(tree, ignore_errors=True)
+    tree.mkdir()
+    files = []
+    for source in REAL_SOURCES:
+        copy = tree / source.name
+        copy.write_bytes(source.read_bytes())
+        files.append(copy)
+    monkeypatch.setattr(release, "INIT", files[0])
+    monkeypatch.setattr(release, "SETUP", files[1])
+    monkeypatch.setattr(release, "BANNERS", tuple(files[2:]))
+    return files
+
+
+def test_set_version_writes_the_four_sources_and_nothing_else(tmp_path, monkeypatch):
+    files = _tree(tmp_path, monkeypatch)
+    before = [f.read_bytes() for f in files]
+    old = release.check()
+    assert release.set_version("9.8.7") == files
+    for f, was in zip(files, before):
+        now = f.read_bytes()
+        assert now != was
+        shown = "v9.8.7" if f.suffix == ".svg" else "9.8.7"
+        was_shown = f"v{old}" if f.suffix == ".svg" else old
+        assert now.count(shown.encode()) == was.count(shown.encode()) + 1
+        assert now.replace(shown.encode(), was_shown.encode()) == was
+    assert [b.read_text().count('id="version"') for b in files[2:]] == [1, 1]
+
+
+def test_set_version_refuses_a_bad_version_and_changes_no_file(tmp_path, monkeypatch):
+    files = _tree(tmp_path, monkeypatch)
+    before = [f.read_bytes() for f in files]
+    for bad in ("1.2", "1.2.3-rc1", "v1.2.3", "1.2.3.4", ""):
+        with pytest.raises(release.ReleaseError, match="MAJOR.MINOR.PATCH"):
+            release.set_version(bad)
+    assert [f.read_bytes() for f in files] == before
+
+
+@pytest.mark.parametrize("which", range(4))
+def test_set_version_refuses_a_source_not_found_once(tmp_path, monkeypatch, which):
+    for broken in ("", "<svg/>\n"):
+        files = _tree(tmp_path, monkeypatch)
+        files[which].write_text(broken, encoding="utf-8")
+        before = [f.read_bytes() for f in files]
+        with pytest.raises(release.ReleaseError, match="found 0"):
+            release.set_version("9.8.7")
+        assert [f.read_bytes() for f in files] == before
+    # a version stated twice is as unclear as one not stated
+    files = _tree(tmp_path, monkeypatch)
+    files[which].write_bytes(
+        files[which].read_bytes() + b"\n" + files[which].read_bytes()
+    )
+    before = [f.read_bytes() for f in files]
+    with pytest.raises(release.ReleaseError, match="found 2"):
+        release.set_version("9.8.7")
+    assert [f.read_bytes() for f in files] == before
+
+
+def test_set_version_then_check_agree(tmp_path, monkeypatch):
+    _tree(tmp_path, monkeypatch)
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text("## [9.8.7] - 2026-01-01\n\n- x\n", encoding="utf-8")
+    monkeypatch.setattr(release, "CHANGELOG", changelog)
+    release.set_version("9.8.7")
+    assert release.check("v9.8.7") == "9.8.7"
 
 
 CHANGELOG_SAMPLE = """# Changelog
