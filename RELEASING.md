@@ -11,6 +11,9 @@ makes the release, not a laptop.
    setuptools rewrites it to `0.2.0rc1` inside the wheel.
 2. Set `VERSION` in `core/kernel/__init__.py` and `version` in
    `core/kernel/setup.py` to it.
+   Set the version text (`id="version"`) in `docs/assets/banner-dark.svg` and
+   `docs/assets/banner-light.svg` to `v` plus the version; `tests/test_banner.py`
+   fails until both match.
 3. In `CHANGELOG.md`, move the `[Unreleased]` entries under a new
    `## [X.Y.Z] - YYYY-MM-DD` heading. That section becomes the release notes
    and cannot be empty.
