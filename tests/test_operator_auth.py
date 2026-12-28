@@ -151,7 +151,11 @@ def test_a_tool_that_echoes_the_pin_does_not_leak_it(tmp_path, monkeypatch):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "pkcs11-tool").write_text(
-        '#!/bin/sh\necho "error: bad pin $NGARI_CARD_PIN" >&2\nexit 1\n'
+        "#!/bin/sh\n"
+        'case "$*" in *--list-token-slots*)\n'
+        '  printf "Slot 0 (0x1): Reader\\n  token label        : only\\n"; exit 0;;\n'
+        "esac\n"
+        'echo "error: bad pin $NGARI_CARD_PIN" >&2\nexit 1\n'
     )
     (bin_dir / "pkcs11-tool").chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
@@ -242,6 +246,7 @@ def _export(tmp_path, env, pin_file):
     out = tmp_path / "bundle.json"
     secret = tmp_path / "pass"
     secret.write_bytes(b"correct horse battery staple")
+    secret.chmod(0o600)
     args = ["export-recovery", "--out", str(out), "--passphrase-file", str(secret)]
     if pin_file:
         args += ["--pin-file", str(pin_file)]
@@ -254,6 +259,7 @@ def test_the_gate_lets_a_pinned_card_through_and_audits_it(soft_card, tmp_path, 
     _pin(store, soft_card.pem())
     pin = tmp_path / "pin"
     pin.write_text("123456\n")
+    pin.chmod(0o600)
     code, out = _export(tmp_path, _env(tmp_path, soft_card), pin)
     assert code == 0
     assert out.exists()
@@ -276,6 +282,7 @@ def test_the_gate_stops_a_wrong_pin_and_audits_the_failure(soft_card, tmp_path, 
     _pin(store, soft_card.pem())
     pin = tmp_path / "pin"
     pin.write_text("999999")
+    pin.chmod(0o600)
     code, out = _export(tmp_path, _env(tmp_path, soft_card), pin)
     assert code == 1
     assert not out.exists()
@@ -511,6 +518,7 @@ def test_the_gate_records_a_not_yet_valid_card(soft_card, tmp_path):
     _pin(store, soft_card.pem())
     pin = tmp_path / "pin"
     pin.write_text("123456\n")
+    pin.chmod(0o600)
     code, _ = _export(tmp_path, _env(tmp_path, soft_card), pin)
     assert code == 1
     assert _entries(store)[-1]["details"] == {"ok": False, "reason": "not yet valid"}

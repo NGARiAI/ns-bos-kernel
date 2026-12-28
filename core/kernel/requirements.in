@@ -1,3 +1,6 @@
+# NS-BOS Kernel runtime dependencies. requirements.txt is the lock: every
+# package these need on any supported Python (3.10 and up), each pinned with
+# sha256 hashes. Regenerate it with `make lock`, then run `make sbom`.
 cryptography==50.0.0
 requests==2.34.2
 pyyaml==6.0.3

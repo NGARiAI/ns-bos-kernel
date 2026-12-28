@@ -54,14 +54,14 @@ def test_unseal_without_a_sealed_key_says_so(soft_tpm, keys_dir):
 def test_an_unreadable_sealed_file_fails_closed(soft_tpm, keys_dir, monkeypatch):
     provider = TPMKeyProvider(keys_dir, tcti=soft_tpm)
     provider.load_or_create()
-    real = type(provider.sealed_file).read_bytes
+    real = os.open
 
-    def denied(self):
-        if self.name == "master.key.sealed":
+    def denied(path, *args, **kwargs):
+        if os.path.basename(str(path)) == "master.key.sealed":
             raise OSError(errno.EACCES, "Permission denied")
-        return real(self)
+        return real(path, *args, **kwargs)
 
-    monkeypatch.setattr(type(provider.sealed_file), "read_bytes", denied)
+    monkeypatch.setattr(os, "open", denied)
     with pytest.raises(KeyProviderError, match="cannot read .*Permission denied"):
         TPMKeyProvider(keys_dir, tcti=soft_tpm).load_or_create()
     facts = TPMKeyProvider(keys_dir, tcti=soft_tpm).describe()
@@ -196,3 +196,11 @@ def test_an_owner_without_a_name_is_shown_as_its_number():
         raise KeyError(number)
 
     assert tpm_mod._name(missing, 4242) == "4242"
+
+
+def test_a_device_path_that_cannot_be_inspected_is_named_in_the_diagnosis(tmp_path):
+    loop = tmp_path / "tpmrm0"
+    loop.symlink_to(loop)
+    assert tpm_mod.device_problem(f"device:{loop}") == (
+        f"cannot inspect {loop}: Too many levels of symbolic links"
+    )

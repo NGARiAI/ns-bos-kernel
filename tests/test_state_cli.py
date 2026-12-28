@@ -221,6 +221,7 @@ def test_decrypt_goes_through_the_operator_gate(data, soft_card, capsys):
     }
     wrong = data / "wrong-pin"
     wrong.write_text("999999")
+    wrong.chmod(0o600)
     before = _snapshot(data)
     assert _run(data, "decrypt", "--pin-file", str(wrong), **env) == 1
     assert _snapshot(data) == before
@@ -231,6 +232,7 @@ def test_decrypt_goes_through_the_operator_gate(data, soft_card, capsys):
     )
     pin = data / "pin"
     pin.write_text("123456\n")
+    pin.chmod(0o600)
     assert _run(data, "decrypt", "--pin-file", str(pin), **env) == 0
     fingerprint = cert.fingerprint(hashes.SHA256()).hex()
     assert "operator: Test Operator" in capsys.readouterr().out
@@ -253,6 +255,7 @@ def test_decrypt_by_a_named_operator_records_the_user(data, soft_card, capsys):
     (ops / "jdoe.json").write_bytes(identity_bytes("jdoe", "Jane Doe", fingerprint))
     pin = data / "pin"
     pin.write_text("123456")
+    pin.chmod(0o600)
     env = {
         "NGARI_OPERATOR_AUTH": "card",
         "NGARI_PKCS11_MODULE": soft_card.module,
@@ -282,6 +285,7 @@ def test_decrypt_needs_the_admin_role_once_roles_are_set(data, soft_card, capsys
     (store / "roles.json").write_bytes(roles_bytes({"jdoe": ["reviewer"]}))
     pin = data / "pin"
     pin.write_text("123456")
+    pin.chmod(0o600)
     before = _snapshot(data)
     # With roles set, the gate cannot be off.
     assert _run(data, "decrypt") == 1

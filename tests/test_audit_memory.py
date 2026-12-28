@@ -47,8 +47,8 @@ def test_recent_entries_are_the_last_ones_in_order(big):
         f"k{ENTRIES - 2}",
         f"k{ENTRIES - 1}",
     ]
-    assert big.audit_entry_count() == ENTRIES + 1  # plus the key_provider start entry
-    assert big.export_compliance_report()["audit_entries"] == ENTRIES + 1
+    assert big.audit_entry_count() == ENTRIES + 2  # plus the start entries
+    assert big.export_compliance_report()["audit_entries"] == ENTRIES + 2
 
 
 def test_blank_lines_and_odd_limits(tmp_path):
@@ -58,9 +58,10 @@ def test_blank_lines_and_odd_limits(tmp_path):
         f.write("\n\n")
     assert [e["action"] for e in plane.get_audit_log(5)] == [
         "key_provider",
+        "command_entries_keyed",
         "store_encrypted",
     ]
-    assert plane.audit_entry_count() == 2
+    assert plane.audit_entry_count() == 3
     assert plane.get_audit_log(0) == []
     assert plane.get_audit_log(-1) == []
 

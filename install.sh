@@ -32,6 +32,9 @@
 #   ./install.sh --prefix /opt/nsbos # install somewhere else
 #
 set -euo pipefail
+# Files and directories are made closed to group and others, whatever the
+# caller's umask: the kernel refuses application code that they can write.
+umask 022
 
 REPO="${NSBOS_REPO:-NGARiAI/ns-bos-kernel}"
 PREFIX="${NSBOS_PREFIX:-$HOME/.ngari/kernel}"
@@ -132,9 +135,19 @@ cat <<EOF
 
   There is no model in this repo. Point the kernel at a runtime and weights you supply.
 
-  Your data lives in $PREFIX too, once the kernel has run: the encryption
-  key is $PREFIX/sovereign/keys/master.key, and without it the encrypted
-  files cannot be read. Back it up somewhere other than this machine.
+  Your data lives in $PREFIX too, once the kernel has run. The first start
+  makes the encryption keys in $PREFIX/sovereign/keys/: with the default
+  file provider the key is $PREFIX/sovereign/keys/master.key; with
+  NGARI_KEY_PROVIDER=tpm2 or passphrase it is a keystore.json under a key
+  sealed to the TPM or derived from a passphrase (docs/KEY_PROVIDERS.md).
+  Without the keys the encrypted files cannot be read. Back them up
+  somewhere other than this machine: copy master.key, or run
+  keys export-recovery for a keystore.
+
+  Once the kernel has run, an administrator can make its audit log
+  append-only (this script never uses sudo):
+    sudo chattr +a $PREFIX/sovereign/audit/sovereign_audit.log
+  docs/AUDIT_LOG.md says what that does and when it has to be cleared.
 
   Uninstall:  rm -rf $PREFIX/src $PREFIX/venv
               (all this script wrote; it leaves your data and key in place)

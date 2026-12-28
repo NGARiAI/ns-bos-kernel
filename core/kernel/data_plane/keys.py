@@ -1,9 +1,11 @@
-"""Sources for the data plane's Fernet master key.
+"""Sources for the data plane's keys.
 
-A provider returns the 44-byte urlsafe-base64 Fernet key and reports how that
-key is held. Providers never log, print or raise with key bytes. A provider that
-cannot produce the key raises KeyProviderError and the data plane stops: there
-is no fallback to another provider, and no fresh key when encrypted data exists.
+A provider returns the keys the data plane works with and reports how they
+are held. A provider of one master key returns that 44-byte urlsafe-base64
+Fernet key, and the audit MAC key and the state key are derived from it.
+Providers never log, print or raise with key bytes. A provider that cannot
+produce its keys raises KeyProviderError and the data plane stops: there is
+no fallback to another provider, and no fresh key when encrypted data exists.
 """
 
 import contextlib
@@ -13,14 +15,18 @@ import os
 import secrets
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from cryptography.fernet import Fernet
+
+from . import rng, state
 
 logger = logging.getLogger(__name__)
 
 PROVIDER_ENV = "NGARI_KEY_PROVIDER"
 SEALED_NAME = "master.key.sealed"  # the tpm2 provider's file, beside master.key
+KEYSTORE_NAME = "keystore.json"  # a keystore's working keys, in the same directory
 DEFAULT_PROVIDER = "file"
 
 # link(2) errors on filesystems that cannot hard-link (FAT, some network mounts).
@@ -47,14 +53,67 @@ def validate_key(key: bytes) -> bytes:
     return key
 
 
+class AuditKey(bytes):
+    """The audit MAC key in use: its bytes, and what a store that can hold
+    more than one audit key adds. id is the id every entry written under it
+    names. ring is each audit key the store holds, (id, key), oldest first:
+    what a check of the log looks an entry's key up in. A store with one
+    master key uses plain bytes, and its entries name no key. Never shown."""
+
+    id: str | None
+    ring: tuple[tuple[str, bytes], ...]
+
+    def __new__(cls, secret: bytes, key_id: str | None = None, ring=()):
+        self = super().__new__(cls, secret)
+        self.id = key_id
+        self.ring = tuple(ring)
+        return self
+
+    def __repr__(self) -> str:
+        return f"AuditKey(id={self.id!r})"
+
+    __str__ = __repr__
+
+
+@dataclass(frozen=True)
+class WorkingKeys:
+    """The keys the data plane works with, none of them shown.
+
+    records holds Fernet keys: the first encrypts new records and each is
+    tried to open a stored one. audit is the 32-byte audit MAC key. state is
+    the key agent state is encrypted under, in the form its algorithm takes,
+    and state_id the id written beside that state. state_older holds
+    (id, key) for each state key kept to read what it wrote."""
+
+    records: tuple[bytes, ...] = field(repr=False)
+    audit: bytes = field(repr=False)
+    state: bytes = field(repr=False)
+    state_id: str
+    state_older: tuple[tuple[str, bytes], ...] = field(default=(), repr=False)
+
+
+def keys_of_master(master_key: bytes) -> WorkingKeys:
+    """What a store with one master key works with: the key itself for
+    records, and the audit MAC key and the state key derived from it."""
+    validate_key(master_key)
+    return WorkingKeys(
+        records=(master_key,),
+        audit=state.audit_key(master_key),
+        state=state.state_key(master_key),
+        state_id=state.state_key_id(master_key),
+    )
+
+
 def make_private_dir(path: Path) -> None:
     """Create path, and every missing directory above it, owner-only (0700).
     mkdir's mode covers only the last directory; the ones parents=True makes
     get the umask's, 0755 as a rule, and the store's own directories must
     not be listable by other users. Directories that exist are left as
-    they are."""
+    they are. The directory each one is made in is synced, so that a file
+    made in it and synced is still found after a power cut. FileExistsError
+    when something other than a directory is at path, as mkdir raises."""
     missing = []
-    path = Path(path)
+    path = target = Path(path)
     while not path.exists() and path != path.parent:
         missing.append(path)
         path = path.parent
@@ -65,6 +124,9 @@ def make_private_dir(path: Path) -> None:
             pass
         else:
             os.chmod(directory, 0o700)  # whatever the umask took away
+            _sync_directory(directory.parent)
+    if not target.is_dir():
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(target))
 
 
 def publish_new_file(path: Path, data: bytes) -> bool:
@@ -140,6 +202,18 @@ class KeyProvider(ABC):
         a key. Every other failure raises KeyProviderError.
         """
 
+    def working_keys(self, *, may_create: bool = True) -> WorkingKeys:
+        """The keys the data plane works with. A provider of one master key
+        gives that key and the two derived from it; a provider that holds a
+        keystore gives the keystore's."""
+        return keys_of_master(self.load_or_create(may_create=may_create))
+
+    def change_lock(self):
+        """Held while the keys are read at a start and compared with the
+        audit log, so that no change to them lands in between. A provider
+        whose keys no command changes has nothing to hold."""
+        return contextlib.nullcontext()
+
     @abstractmethod
     def describe(self) -> dict:
         """Facts about how the key is held, measured now. Never the key.
@@ -161,6 +235,16 @@ class FileKeyProvider(KeyProvider):
         return f"FileKeyProvider({str(self.key_file)!r})"
 
     def load_or_create(self, *, may_create: bool = True) -> bytes:
+        keystore = self.key_file.with_name(KEYSTORE_NAME)
+        if keystore.exists():
+            # The store's keys are in the keystore, and may not be the
+            # ones a plaintext key here would give: writing under that key
+            # would undo a rotation without a word.
+            raise KeyProviderError(
+                f"this store has a keystore at {keystore}; the file provider "
+                f"does not read it. Start with {PROVIDER_ENV} set to the provider "
+                "that holds its key-encryption key."
+            )
         try:
             os.chmod(self.key_file.parent, 0o700)
             if not self.key_file.exists():
@@ -177,7 +261,7 @@ class FileKeyProvider(KeyProvider):
                         f"{PROVIDER_ENV}=tpm2, or restore the key from a recovery "
                         "bundle first."
                     )
-                publish_new_file(self.key_file, Fernet.generate_key())
+                publish_new_file(self.key_file, rng.fernet_key())
             if self.key_file.stat().st_mode & 0o077:
                 logger.warning("Key file permissions too open - tightening to 0600")
                 os.chmod(self.key_file, 0o600)
@@ -208,9 +292,16 @@ def _tpm2(keys_dir: Path, environ: Mapping[str, str]) -> KeyProvider:
     return TPMKeyProvider.from_env(keys_dir, environ)
 
 
+def _passphrase(keys_dir: Path, environ: Mapping[str, str]) -> KeyProvider:
+    from .passphrase import PassphraseKeyProvider
+
+    return PassphraseKeyProvider.from_env(keys_dir, environ)
+
+
 _FACTORIES: dict[str, Callable[[Path, Mapping[str, str]], KeyProvider]] = {
     "file": lambda keys_dir, environ: FileKeyProvider(keys_dir / "master.key"),
     "tpm2": _tpm2,
+    "passphrase": _passphrase,
 }
 
 

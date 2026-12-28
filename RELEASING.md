@@ -9,8 +9,11 @@ makes the release, not a laptop.
 1. Pick the version: `MAJOR.MINOR.PATCH`, optionally followed by `a`, `b` or
    `rc` and a number (`0.2.0`, `0.2.0rc1`). `0.2.0-rc1` is refused because
    setuptools rewrites it to `0.2.0rc1` inside the wheel.
-2. Set `VERSION` in `core/kernel/__init__.py` and `version` in
-   `core/kernel/setup.py` to it.
+2. Run `python scripts/release.py set-version X.Y.Z`. It writes the version to
+   `core/kernel/__init__.py`, `core/kernel/setup.py` and the version text of
+   `docs/assets/banner-dark.svg` and `docs/assets/banner-light.svg` (`v` plus
+   the version), and changes nothing else. `tests/test_banner.py` and
+   `release.py check` refuse a banner that does not match.
 3. In `CHANGELOG.md`, move the `[Unreleased]` entries under a new
    `## [X.Y.Z] - YYYY-MM-DD` heading. That section becomes the release notes
    and cannot be empty.
@@ -27,9 +30,9 @@ makes the release, not a laptop.
 side; build and attest starts only when both pass, and publish release after
 it:
 
-1. **verify tag**: the tag equals `v` plus the version in both version files,
-   `CHANGELOG.md` has a section for it, and the tagged commit is on the default
-   branch.
+1. **verify tag**: the tag equals `v` plus the version in both version files
+   and in both banners, `CHANGELOG.md` has a section for it, and the tagged
+   commit is on the default branch.
 2. **ci**: the full CI workflow.
 3. **build and attest**: `make build`, then `make smoke` on the wheel. The wheel
    must match, byte for byte, the one the CI build job made on another runner.
@@ -84,9 +87,15 @@ it; then that `SHA256SUMS` lists exactly the wheel, source tarball and SBOM
 of one version, that the directory holds those, `SHA256SUMS` and
 `SHA256SUMS.sig` and nothing else, and that each file matches its line. It
 prints the key's fingerprint; compare it with the published one. It needs
-`ssh-keygen` (package `openssh-client`) and no network, so it works on an
-air-gapped machine. Run a copy of `release.py` you already trust, not the
-one inside the tarball being checked. Exit status 0 means verified, 1 not.
+`ssh-keygen` (package `openssh-client`) in `/usr/bin` or `/bin`, the only
+places it looks, and no network, so it works on an air-gapped machine. The
+lookup is fixed on purpose, so that a file named `ssh-keygen` in the current
+directory or elsewhere on `PATH` does not run, and it has no setting. Where
+the system keeps `ssh-keygen` elsewhere (NixOS, Guix, a build under
+`/usr/local`), link the one you trust into `/usr/bin` as root:
+`ln -s /full/path/to/ssh-keygen /usr/bin/ssh-keygen`. Run a copy of
+`release.py` you already trust, not the one inside the tarball being
+checked. Exit status 0 means verified, 1 not.
 
 Without the script, the same checks by hand, from the directory that holds
 `vX.Y.Z/`. `KEY` is the release public key you got from the maintainer,
@@ -109,6 +118,17 @@ With network access, the attestation also ties each file to the workflow
 run and commit that built it:
 
     gh attestation verify ns_bos-X.Y.Z-py3-none-any.whl --repo OWNER/REPO
+
+## Install without a network
+
+`make offline-kit RELEASE_DIR=vX.Y.Z KEY=ngari-release.pub` verifies a
+downloaded release and turns it into a kit that installs on a machine with no
+network: the release's wheel, the dependencies of its lock as wheels, and the
+release files with `SHA256SUMS.sig`. On the target, `release.py verify` runs
+from a copy that did not travel with the kit, with the release public key
+from the maintainer, and the installer is taken from the source tarball that
+the signature covers. The steps, and what each one authenticates, are in
+`docs/OFFLINE_INSTALL.md`.
 
 ## Rebuild and compare
 

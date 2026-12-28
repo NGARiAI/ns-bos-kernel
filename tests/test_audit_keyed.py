@@ -59,7 +59,10 @@ def _rebuild(dp, entries, *, mac_key=None, strip=False):
 @pytest.mark.part11("11.10(e)")
 def test_every_entry_written_by_the_plane_carries_a_mac(plane):
     entries = _entries(plane)
-    assert [e["action"] for e in entries] == ["key_provider"] + ["store_encrypted"] * 3
+    assert [e["action"] for e in entries] == [
+        "key_provider",
+        "command_entries_keyed",
+    ] + ["store_encrypted"] * 3
     assert all(len(e["mac"]) == 64 for e in entries)
     assert plane.verify_audit_integrity()
 
@@ -120,7 +123,7 @@ def test_unkeyed_history_verifies_once_adopted(tmp_path):
     plane = SovereignDataPlane(data_dir=str(tmp_path / "sovereign"))
     plane.store_encrypted("new", 1)
     entries = _entries(plane)
-    assert ["mac" in e for e in entries] == [False, False, True, True]
+    assert ["mac" in e for e in entries] == [False, False, True, True, True]
     # Nobody has vouched for the two unkeyed entries yet.
     assert not plane.verify_audit_integrity()
     assert audit_cli.cli(["adopt-legacy"], {"NGARI_DATA_DIR": str(tmp_path)}) == 0
@@ -147,12 +150,12 @@ def test_a_non_string_mac_is_a_failure_not_a_crash(plane):
 
 def test_truncation_is_caught_by_the_anchor(plane):
     anchor = audit_anchor(plane.audit_log)
-    assert anchor == {"entries": 4, "tail": _entries(plane)[-1]["hash"]}
+    assert anchor == {"entries": 5, "tail": _entries(plane)[-1]["hash"]}
     lines = plane.audit_log.read_text().splitlines()
     plane.audit_log.write_text("\n".join(lines[:-1]) + "\n")
     assert plane.verify_audit_integrity()  # the chain alone cannot tell
     assert not plane.verify_audit_integrity(anchor)
-    assert "log has 3 entries, the anchor recorded 4" in check_audit_chain(
+    assert "log has 4 entries, the anchor recorded 5" in check_audit_chain(
         plane.audit_log, plane._audit_mac_key, anchor
     )
 
@@ -195,15 +198,15 @@ def test_anchor_then_verify_on_the_command_line(tmp_path, capsys):
     assert audit_cli.cli(["anchor"], env) == 0
     anchor = tmp_path / "anchor.json"
     anchor.write_text(capsys.readouterr().out)
-    assert json.loads(anchor.read_text())["entries"] == 2
+    assert json.loads(anchor.read_text())["entries"] == 3
     assert audit_cli.cli(["verify", "--anchor", str(anchor)], env) == 0
-    assert "2 entries verified and matches the anchor" in capsys.readouterr().out
+    assert "3 entries verified and matches the anchor" in capsys.readouterr().out
     assert dp.audit_log.read_bytes() == before  # neither command appends
 
     lines = dp.audit_log.read_text().splitlines()
     dp.audit_log.write_text(lines[0] + "\n")
     assert audit_cli.cli(["verify", "--anchor", str(anchor)], env) == 1
-    assert "anchor recorded 2" in capsys.readouterr().err
+    assert "anchor recorded 3" in capsys.readouterr().err
     assert audit_cli.cli(["anchor"], env) == 0  # the shorter log is itself valid
 
 
@@ -279,4 +282,4 @@ def test_python_dash_m_runs_the_audit_command(tmp_path):
         timeout=60,
     )
     assert run.returncode == 0, run.stderr
-    assert "2 entries verified" in run.stdout
+    assert "3 entries verified" in run.stdout

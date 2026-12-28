@@ -56,7 +56,7 @@ jobs:
   test:
     name: test (py${{ matrix.python }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -69,6 +69,9 @@ jobs:
       NGARI_REQUIRE_TPM_SIM: "1"
       # And for the PIV/CAC operator check on a SoftHSM token.
       NGARI_REQUIRE_PKCS11_SIM: "1"
+      # And for the console tests, which start the console process with the
+      # interpreter of .venv-console (`make console-venv`, built by `make cov`).
+      NGARI_REQUIRE_CONSOLE_VENV: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -85,6 +88,42 @@ jobs:
         run: python -m pip install --require-hashes -r core/kernel/requirements.txt -r core/kernel/requirements-dev.txt
       - name: Tests with coverage
         run: make cov PYTHON=python
+      - name: The console under the FIPS provider (skips where no provider is installed)
+        run: make test-console-fips PYTHON=python
+      - name: Key commands stopped at every durable step
+        if: matrix.python == '3.13'
+        run: make crash-points PYTHON=python
+      - name: The kernel with no network at all
+        if: matrix.python == '3.13'
+        run: make zero-egress PYTHON=python
+      - name: The offline kit installed with no network
+        if: matrix.python == '3.13'
+        run: make offline-kit-e2e PYTHON=python
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.python == '3.13'
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - name: The web UI's committed build is what its sources build (npm ci runs no install script)
+        if: matrix.python == '3.13'
+        run: make ui-check PYTHON=python
+      - name: The web UI build tests, with Node required
+        if: matrix.python == '3.13'
+        env:
+          NGARI_REQUIRE_NODE: "1"
+        run: python -m pytest tests/test_console_ui_build.py -q
+      - name: The console in headless Chromium (browser, OS libraries and tests)
+        if: matrix.python == '3.13'
+        env:
+          NGARI_REQUIRE_BROWSER: "1"
+          NGARI_REQUIRE_NODE: "1"
+        run: make browser PYTHON=python PW_ARGS=--with-deps
+      - name: The tests that need root, under sudo
+        if: matrix.python == '3.13'
+        # sudo resets the environment and sets its own PATH, so the setup-python
+        # interpreter is passed in. This step is last: it leaves nothing in the
+        # checkout, and nothing after it would meet a file of root's.
+        run: sudo env "PATH=$PATH" ${LD_LIBRARY_PATH:+"LD_LIBRARY_PATH=$LD_LIBRARY_PATH"} make test-root PYTHON=python
 
   test-arm64:
     # Jetson and Raspberry Pi are aarch64. Seccomp syscall numbers and the HAL
@@ -93,11 +132,14 @@ jobs:
     name: test (py3.12, arm64)
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
+    timeout-minutes: 150
     env:
       NGARI_REQUIRE_BWRAP: "1"
       NGARI_REQUIRE_TPM_SIM: "1"
       NGARI_REQUIRE_PKCS11_SIM: "1"
+      # And for the console tests, which start the console process with the
+      # interpreter of .venv-console (`make console-venv`, built by `make cov`).
+      NGARI_REQUIRE_CONSOLE_VENV: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -1,0 +1,177 @@
+# Security rules for the NS-BOS Kernel, run by `make semgrep`. Each one holds
+# the code to a statement the project makes elsewhere: no shell, no code built
+# from data, approved algorithms only, no unsafe loading, TLS checks left on,
+# and no secret in a log line. They are this project's own rules; none comes
+# from a registry, so a run needs no network.
+rules:
+  - id: no-shell
+    languages: [python]
+    severity: ERROR
+    message: >-
+      A command runs through a shell. Pass an argument list to subprocess
+      without shell=True (SECURITY.md, Code Level).
+    pattern-either:
+      - pattern: subprocess.$FUNC(..., shell=True, ...)
+      - pattern: os.system(...)
+      - pattern: os.popen(...)
+      - pattern: subprocess.getoutput(...)
+      - pattern: subprocess.getstatusoutput(...)
+      - pattern: asyncio.create_subprocess_shell(...)
+
+  - id: no-code-from-data
+    languages: [python]
+    severity: ERROR
+    message: >-
+      eval, exec and compile turn data into code. Outside the sandbox, which
+      builds the program it then confines, the kernel runs no code it was
+      handed (SECURITY.md, Code Level).
+    paths:
+      exclude:
+        - core/kernel/sandbox/
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+      - pattern: compile(...)
+
+  - id: approved-hashes-only
+    languages: [python]
+    severity: ERROR
+    message: >-
+      MD5, SHA-1 and BLAKE2 are not approved hash functions for new use.
+      Use SHA-256 or another SHA-2 or SHA-3 function (docs/FIPS.md).
+    pattern-either:
+      - pattern: hashlib.md5(...)
+      - pattern: hashlib.sha1(...)
+      - pattern: hashlib.blake2b(...)
+      - pattern: hashlib.blake2s(...)
+      - pattern: hashlib.new("=~/(?i)^(md5|sha1|blake2[bs])$/", ...)
+      - pattern: hmac.new($KEY, $MSG, "=~/(?i)^(md5|sha1)$/", ...)
+      - pattern: hmac.new(..., digestmod="=~/(?i)^(md5|sha1)$/", ...)
+      - pattern: hmac.new(..., hashlib.md5, ...)
+      - pattern: hmac.new(..., hashlib.sha1, ...)
+      - pattern: cryptography.hazmat.primitives.hashes.MD5(...)
+      - pattern: cryptography.hazmat.primitives.hashes.SHA1(...)
+      - pattern: cryptography.hazmat.primitives.hashes.BLAKE2b(...)
+      - pattern: cryptography.hazmat.primitives.hashes.BLAKE2s(...)
+
+  - id: approved-ciphers-only
+    languages: [python]
+    severity: ERROR
+    message: >-
+      This cipher, mode or key agreement is not an approved one. The
+      algorithms the kernel may use are listed in docs/FIPS.md.
+    pattern-either:
+      - pattern: cryptography.hazmat.primitives.ciphers.algorithms.ChaCha20(...)
+      - pattern: cryptography.hazmat.primitives.ciphers.algorithms.TripleDES(...)
+      - pattern: cryptography.hazmat.primitives.ciphers.algorithms.Blowfish(...)
+      - pattern: cryptography.hazmat.primitives.ciphers.algorithms.ARC4(...)
+      - pattern: cryptography.hazmat.primitives.ciphers.algorithms.CAST5(...)
+      - pattern: cryptography.hazmat.primitives.ciphers.algorithms.IDEA(...)
+      - pattern: cryptography.hazmat.primitives.ciphers.algorithms.SEED(...)
+      - pattern: cryptography.hazmat.primitives.ciphers.algorithms.Camellia(...)
+      - pattern: cryptography.hazmat.primitives.ciphers.algorithms.SM4(...)
+      - pattern: cryptography.hazmat.decrepit.ciphers.algorithms.$CIPHER(...)
+      - pattern: cryptography.hazmat.primitives.ciphers.modes.ECB(...)
+      - pattern: cryptography.hazmat.primitives.ciphers.aead.ChaCha20Poly1305(...)
+      - pattern: cryptography.hazmat.primitives.asymmetric.x25519.$CLASS.$METHOD(...)
+      - pattern: cryptography.hazmat.primitives.asymmetric.x448.$CLASS.$METHOD(...)
+      - pattern: cryptography.hazmat.primitives.asymmetric.ed448.$CLASS.$METHOD(...)
+
+  - id: scrypt-only-for-old-recovery-bundles
+    languages: [python]
+    severity: ERROR
+    message: >-
+      scrypt is not an approved key derivation function. It stays only to
+      open recovery bundles of format version 1; derive new keys with
+      PBKDF2-HMAC-SHA256 (docs/FIPS.md).
+    paths:
+      exclude:
+        - core/kernel/data_plane/recovery.py
+    pattern-either:
+      - pattern: hashlib.scrypt(...)
+      - pattern: cryptography.hazmat.primitives.kdf.scrypt.Scrypt(...)
+      - pattern: cryptography.hazmat.primitives.kdf.argon2.$CLASS(...)
+
+  - id: no-random-module
+    languages: [python]
+    severity: ERROR
+    message: >-
+      The random module is not a source of secrets, and the kernel has no
+      other use for it. Use secrets or os.urandom.
+    pattern-either:
+      - pattern: random.$FUNC(...)
+      - pattern: numpy.random.$FUNC(...)
+
+  - id: no-unsafe-loading
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Loading this format runs code its author chose. Read JSON, or YAML
+      with yaml.safe_load.
+    pattern-either:
+      - pattern: pickle.load(...)
+      - pattern: pickle.loads(...)
+      - pattern: pickle.Unpickler(...)
+      - pattern: marshal.load(...)
+      - pattern: marshal.loads(...)
+      - pattern: shelve.open(...)
+      - pattern: yaml.unsafe_load(...)
+      - pattern: yaml.full_load(...)
+      - patterns:
+          - pattern: yaml.load(...)
+          - pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)
+          - pattern-not: yaml.load(..., Loader=yaml.CSafeLoader, ...)
+
+  - id: tls-checks-stay-on
+    languages: [python]
+    severity: ERROR
+    message: >-
+      This turns off the check of a TLS certificate or of the host it names.
+    pattern-either:
+      - pattern: $CALL(..., verify=False, ...)
+      - pattern: ssl._create_unverified_context(...)
+      - pattern: $CONTEXT.check_hostname = False
+      - pattern: $CONTEXT.verify_mode = ssl.CERT_NONE
+      - pattern: urllib3.disable_warnings(...)
+
+  - id: no-predictable-temporary-name
+    languages: [python]
+    severity: ERROR
+    message: >-
+      tempfile.mktemp returns a name another process can take first. Use
+      mkstemp, mkdtemp or NamedTemporaryFile.
+    pattern: tempfile.mktemp(...)
+
+  - id: no-chmod-open-to-everyone
+    languages: [python]
+    severity: ERROR
+    message: >-
+      This mode lets every user on the machine write the file or directory,
+      whatever the umask says.
+    patterns:
+      - pattern-either:
+          - pattern: os.chmod($PATH, $MODE, ...)
+          - pattern: os.fchmod($FD, $MODE)
+          - pattern: os.lchmod($PATH, $MODE)
+          - pattern: $OBJ.chmod($MODE)
+      - metavariable-regex:
+          metavariable: $MODE
+          regex: ^0o?[0-7]*[2367]$
+
+  - id: no-secret-in-a-log-line
+    languages: [python]
+    severity: ERROR
+    message: >-
+      A key, passphrase or PIN is passed to a logging call. Key material
+      never reaches a log, an exception or the audit log.
+    patterns:
+      - pattern-either:
+          - patterns:
+              - pattern: $LOG.$LEVEL(..., <... $SECRET ...>, ...)
+              - metavariable-regex:
+                  metavariable: $LEVEL
+                  regex: ^(debug|info|warning|error|exception|critical|log)$
+          - pattern: print(..., <... $SECRET ...>, ...)
+      - metavariable-regex:
+          metavariable: $SECRET
+          regex: ^(master_key|key_bytes|raw_key|private_key|mac_key|kek|passphrase|password|pin|secret)$

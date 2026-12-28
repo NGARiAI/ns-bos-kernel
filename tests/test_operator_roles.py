@@ -6,6 +6,7 @@ no admin.
 
 import datetime
 import json
+import re
 import stat
 import threading
 import time
@@ -17,7 +18,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
 
-from core.kernel.data_plane import keys_cli
+from core.kernel.data_plane import fips, keys_cli
 from core.kernel.data_plane.operator_auth import OperatorAuthError, identity_bytes
 from core.kernel.data_plane.roles import (
     COMMAND_ROLES,
@@ -44,7 +45,7 @@ def _cert(cn="Jane Q. Doe", key=None, start_days_ago=1, days=30):
     start = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
         days=start_days_ago
     )
-    return (
+    builder = (
         x509.CertificateBuilder()
         .subject_name(name)
         .issuer_name(name)
@@ -52,8 +53,14 @@ def _cert(cn="Jane Q. Doe", key=None, start_days_ago=1, days=30):
         .serial_number(x509.random_serial_number())
         .not_valid_before(start)
         .not_valid_after(start + datetime.timedelta(days=days))
-        .sign(key, hashes.SHA256())
     )
+    try:
+        return builder.sign(key, hashes.SHA256())
+    except ValueError:
+        if not fips.probe({fips.FIPS_ENV: "1"})["ok"]:
+            raise
+        # A FIPS-only library will not sign with a key the kernel refuses.
+        pytest.skip("this library refuses to sign with the weak key the test needs")
 
 
 def _write(tmp_path, cert, name="cert.pem"):
@@ -100,6 +107,7 @@ def _env(tmp_path, card=None):
 def _pin_file(tmp_path, text="123456"):
     pin = tmp_path / "pin"
     pin.write_text(text)
+    pin.chmod(0o600)
     return str(pin)
 
 
@@ -151,7 +159,7 @@ def test_a_roles_link_to_nothing_fails_closed(tmp_path):
     import os
 
     os.symlink(tmp_path / "unmounted" / "roles.json", tmp_path / "roles.json")
-    with pytest.raises(OperatorAuthError, match="link to a file that does not exist"):
+    with pytest.raises(OperatorAuthError, match="a link to nothing is on the way"):
         load_roles(tmp_path)
 
 
@@ -228,14 +236,36 @@ def test_an_operator_without_the_role_is_refused(roles, operator, command, why):
     assert caught.value.fingerprint == "f" * 64
 
 
+def test_the_card_page_names_every_command_each_role_gates():
+    from pathlib import Path
+
+    page = (Path(__file__).parent.parent / "docs" / "PIV_CAC.md").read_text()
+    (row,) = [line for line in page.splitlines() if line.startswith("| `admin` |")]
+    named = set(re.findall(r"`([a-z]+ [a-z-]+)`", row))
+    assert named == {c for c, r in COMMAND_ROLES.items() if r == "admin"}
+
+
 def test_every_gated_command_has_a_role():
     assert COMMAND_ROLES == {
         "keys migrate": "admin",
+        "keys accept-keystore": "admin",
+        "keys rotate": "admin",
+        "keys rewrite": "admin",
+        "keys retire": "admin",
+        "keys destroy": "admin",
         "keys export-recovery": "admin",
         "keys restore": "admin",
         "keys pin-operator": "admin",
         "keys set-roles": "admin",
+        "keys reactivate": "admin",
         "state decrypt": "admin",
+        "audit adopt-legacy": "admin",
+        "audit checkpoint-set-aside": "admin",
+        "audit export-target": "admin",
+        "changes withdraw": "admin",
+        "changes abort-pending": "admin",
+        "console disable": "admin",
+        "console clock-ack": "admin",
     }
 
 
@@ -262,7 +292,10 @@ def test_the_first_roles_are_set_without_a_card(tmp_path, capsys):
         "jdoe",
     )
     assert entry["details"] == {"from": [], "to": ["admin", "reviewer"]}
-    assert "mac" not in entry
+    from core.kernel.data_plane import _entry_mac, state
+
+    audit = state.audit_key((store / "keys" / "master.key").read_bytes())
+    assert entry["mac"] == _entry_mac(audit, entry)  # keyed, as the kernel writes
 
 
 def test_with_roles_set_the_gate_cannot_be_off(tmp_path, capsys):
@@ -274,6 +307,7 @@ def test_with_roles_set_the_gate_cannot_be_off(tmp_path, capsys):
     out = tmp_path / "bundle.json"
     secret = tmp_path / "pass"
     secret.write_bytes(b"correct horse battery staple")
+    secret.chmod(0o600)
     args = ["export-recovery", "--out", str(out), "--passphrase-file", str(secret)]
     assert keys_cli.cli(args, _env(tmp_path)) == 1
     assert not out.exists()
@@ -341,7 +375,7 @@ def test_retiring_the_last_card_does_not_reopen_pinning(soft_card, tmp_path, cap
     soft_card.issue(cn="Mallory")
     cert_file = tmp_path / "m.pem"
     cert_file.write_bytes(soft_card.pem())
-    pin = ["pin-operator", "--cert", str(cert_file), "--user", "bob"]
+    pin = ["pin-operator", "--without-card", "--cert", str(cert_file), "--user", "carl"]
     # Gate off: roles are set, so refused.
     assert keys_cli.cli(pin, _env(tmp_path)) == 1
     assert "needs NGARI_OPERATOR_AUTH=card" in capsys.readouterr().err
@@ -373,7 +407,7 @@ def test_only_a_store_that_never_had_an_operator_pins_without_a_card(
         (ops / left).write_text("x")
     cert_file = _write(tmp_path, _cert())
     monkeypatch.setattr(keys_cli.sys.stdin, "isatty", lambda: False, raising=False)
-    pin = ["pin-operator", "--cert", str(cert_file), "--user", "jdoe"]
+    pin = ["pin-operator", "--without-card", "--cert", str(cert_file), "--user", "jdoe"]
     assert keys_cli.cli(pin, _env(tmp_path, soft_card)) == 1
     assert not (ops / "jdoe.json").exists()
 
@@ -384,7 +418,7 @@ def test_a_write_in_progress_does_not_count_as_an_operator(soft_card, tmp_path):
     ops.mkdir()
     (ops / ".jdoe.json.123.ab.tmp").write_text("{")  # left by a crash
     cert_file = _write(tmp_path, _cert())
-    pin = ["pin-operator", "--cert", str(cert_file), "--user", "jdoe"]
+    pin = ["pin-operator", "--without-card", "--cert", str(cert_file), "--user", "jdoe"]
     assert keys_cli.cli(pin, _env(tmp_path, soft_card)) == 0
 
 
@@ -519,13 +553,17 @@ def test_bad_arguments_are_refused(tmp_path, capsys, user, roles, why):
     assert not (store / "roles.json").exists()
 
 
-def test_an_audit_log_that_cannot_be_written_is_reported(tmp_path):
+def test_an_audit_log_that_cannot_be_written_is_reported(tmp_path, monkeypatch):
     store = _store(tmp_path)
     _name(store, "jdoe", _cert())
-    (store / "audit").mkdir()
-    (store / "audit" / "sovereign_audit.log").mkdir()
-    with pytest.raises(keys_cli.MigrationError, match="roles changed, but the audit"):
+
+    def refuse(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(keys_cli, "append_audit", refuse)
+    with pytest.raises(keys_cli.MigrationError, match="roles not changed: the audit"):
         keys_cli.set_roles(store, "jdoe", "admin")
+    assert load_roles(store) is None
 
 
 def test_a_change_waits_for_one_in_progress(tmp_path):
@@ -599,6 +637,7 @@ def test_a_broken_roles_file_stops_the_list(tmp_path, capsys):
 def _export(tmp_path, env, pin=True):
     secret = tmp_path / "pass"
     secret.write_bytes(b"correct horse battery staple")
+    secret.chmod(0o600)
     out = tmp_path / "bundle.json"
     args = ["export-recovery", "--out", str(out), "--passphrase-file", str(secret)]
     if pin:
@@ -688,7 +727,7 @@ def _revoke_while_the_pin_is_typed(tmp_path, store, run, user):
     import os
 
     fifo = tmp_path / "pin.fifo"
-    os.mkfifo(fifo)
+    os.mkfifo(fifo, 0o600)
     result = {}
     worker = threading.Thread(target=lambda: result.update(code=run(str(fifo))))
     worker.start()
@@ -707,6 +746,7 @@ def test_a_role_taken_away_while_the_pin_is_typed_counts(soft_card, tmp_path, ca
     _roles(store, {"boss": ["admin"], "bob": ["admin"]})
     secret = tmp_path / "pass"
     secret.write_bytes(b"correct horse battery staple")
+    secret.chmod(0o600)
     out = tmp_path / "bundle.json"
     export = ["export-recovery", "--out", str(out), "--passphrase-file", str(secret)]
 
@@ -722,7 +762,7 @@ def test_a_role_taken_away_while_the_pin_is_typed_counts(soft_card, tmp_path, ca
     "args",
     [["migrate"], ["export-recovery", "--out", "{tmp}/b.json"],
      ["restore", "--bundle", "{tmp}/b.json"],
-     ["pin-operator", "--cert", "{tmp}/c.pem", "--user", "jroe"],
+     ["pin-operator", "--without-card", "--cert", "{tmp}/c.pem", "--user", "jroe"],
      ["set-roles", "--user", "jdoe", "--roles", "admin,author"]],
 )  # fmt: skip
 @pytest.mark.part11("11.10(g)")
@@ -748,14 +788,28 @@ def test_roles_set_through_the_gate_record_the_admin(soft_card, tmp_path, capsys
     store = _store(tmp_path)
     cert = soft_card.issue()
     env = _env(tmp_path, soft_card)
-    first = ["pin-operator", "--cert", str(_write(tmp_path, cert)), "--user", "jdoe"]
+    first = [
+        "pin-operator",
+        "--without-card",
+        "--cert",
+        str(_write(tmp_path, cert)),
+        "--user",
+        "jdoe",
+    ]
     assert keys_cli.cli(first, env) == 0
     pin = _pin_file(tmp_path)
     # No roles file yet: any pinned operator may set the first roles.
     grant = ["set-roles", "--user", "jdoe", "--roles", "admin", "--pin-file", pin]
     assert keys_cli.cli(grant, env) == 0
     second = _write(tmp_path, _cert("John Roe"), "second.pem")
-    pin_second = ["pin-operator", "--cert", str(second), "--user", "jroe"]
+    pin_second = [
+        "pin-operator",
+        "--without-card",
+        "--cert",
+        str(second),
+        "--user",
+        "jroe",
+    ]
     assert keys_cli.cli([*pin_second, "--pin-file", pin], env) == 0
     entries = _entries(store)
     assert [(e["action"], e["actor"], e["resource"]) for e in entries] == [
@@ -767,3 +821,18 @@ def test_roles_set_through_the_gate_record_the_admin(soft_card, tmp_path, capsys
     ]
     assert "role" not in entries[1]["details"]  # no roles file when it was checked
     assert entries[3]["details"]["role"] == "admin"
+
+
+def test_a_temporary_file_a_killed_process_left_blocks_no_later_roles_change(tmp_path):
+    import os
+
+    from core.kernel.data_plane.roles import load_roles, roles_path, write_roles
+
+    store = tmp_path / "sovereign"
+    store.mkdir()
+    write_roles(store, {"jdoe": ["admin"]})
+    left = roles_path(store).with_name(f".roles.json.{os.getpid()}.new")
+    left.write_bytes(b"{")  # what a run killed while writing leaves
+    write_roles(store, {"jdoe": ["admin", "approver"]})
+    assert load_roles(store) == {"jdoe": ["admin", "approver"]}
+    assert left.read_bytes() == b"{"  # not taken for this run's own

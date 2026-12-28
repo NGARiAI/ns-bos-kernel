@@ -19,14 +19,38 @@ master key holds this one too: with `NGARI_KEY_PROVIDER=tpm2` agent state is
 bound to the TPM, and a recovery bundle of the master key recovers agent state.
 There is no second key to back up.
 
+In a store with a keystore (`docs/KEY_PROVIDERS.md`) the state key is a key
+of its own in the keystore, with its own id, and nothing is derived. A store
+moved to a keystore keeps the key and the id it had, so its encrypted state
+opens unchanged. The state key can then be rotated with `keys rotate
+--purpose state`: new state is written under the new key, and a file written
+before is opened with the key its `key_id` names, for as long as the
+keystore keeps that key.
+
 ## On disk
 
 An encrypted file is one JSON object:
 
     {"format": "ngari-encrypted-v1", "key_id": "<32 hex>", "token": "<Fernet token>"}
 
-`key_id` names the master key the file belongs to (16 bytes derived with info
-`ngari-key-id-v1`); it reveals nothing about the key. The token holds the exact
+`key_id` names the key the file is under: for a store with one master key,
+16 bytes derived from it with info `ngari-key-id-v1`, and in a keystore the
+state key's id. It reveals nothing about the key.
+
+The token is a Fernet token (AES-128-CBC with HMAC-SHA256) under the state
+key of a store with one master key, and under the state key a keystore got
+from it. Under a state key a keystore made since (by `keys rotate --purpose
+state`, or for a new `tpm2` or `passphrase` store) it is AES-256-GCM: the record
+format of `KEY_PROVIDERS.md` (marker, key id, 12-byte random nonce,
+ciphertext and tag) in urlsafe base64. Its tag also covers the name of the
+file the state was sealed for: `registry`, `tasks`, or a message's name
+without `.json` or `.enc.json`. State copied from one of these files into
+another does not open there and is treated as damaged. That holds for
+AES-256-GCM state only: while a Fernet state key is kept to read older
+state, a Fernet envelope copied from one file into another opens there.
+`state rewrite` says when no file needs it any more, and `keys retire`
+retires it. `state encrypt` and
+`state decrypt` keep each message's name, so a round trip changes nothing. The token holds the exact
 bytes the plaintext file would have held. Messages written while encryption is
 on are named `<topic>_<time>_<hex>.enc.json`; messages written before keep
 their names and stay readable where they are.
@@ -52,8 +76,9 @@ nothing on disk. Going back to plaintext is `state decrypt`.
     python -m core.kernel state status
     python -m core.kernel state encrypt
     python -m core.kernel state decrypt [--pin-file FILE]
+    python -m core.kernel state rewrite
 
-All three take `--data-dir` (default `$NGARI_DATA_DIR`).
+All four take `--data-dir` (default `$NGARI_DATA_DIR`).
 
 `status` prints what is encrypted, the key ids found, any set-aside files
 and any temporary files a killed write left behind; both kinds can hold
@@ -65,6 +90,18 @@ it back into the exact bytes it held before, for an earlier kernel or an
 application that reads the files. With `NGARI_OPERATOR_AUTH=card`, `decrypt`
 needs the operator's card (see `PIV_CAC.md`); `encrypt` only adds protection
 and does not.
+
+`rewrite` is for a store with a keystore, after the state key was rotated:
+it re-encrypts under the state key in use the registry, the task file and
+every encrypted message that an older state key wrote. Each file is opened
+with the key its `key_id` names, sealed under the key in use, read back, and
+put in place of the old file in one rename. A file already under the key in
+use is passed over, so a run that was stopped is finished by running it
+again, and state in the clear is left alone. A file that cannot be read is
+left as it is and named, and the command exits 1. A run that rewrote
+anything records one `state_rewritten` entry, with the id of the state key
+as its resource and the counts `rewritten`, `already` and `unreadable`.
+Once no file names an old state key, `keys retire` can retire it.
 
 Stop the kernel, and any application that builds `NSBOSKernel` or
 `AgentRuntime` on this data directory, first: a live one writes its own copy

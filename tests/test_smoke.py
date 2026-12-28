@@ -113,8 +113,8 @@ def test_tool_call_extraction_bad_json_does_not_crash():
     assert oi._extract_tool_calls_from_content("{not json at all") is None
 
 
-def test_factory_registry_json_serializable():
-    registry = ModelRegistry(registry_dir="/tmp/ngari-kernel-test-registry")
+def test_factory_registry_json_serializable(tmp_path):
+    registry = ModelRegistry(registry_dir=str(tmp_path / "registry"))
     registry.models.clear()
     data = {"models": len(registry.models), "files": [str(registry.registry_file)]}
     assert json.dumps(data) is not None
