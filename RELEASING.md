@@ -9,8 +9,11 @@ makes the release, not a laptop.
 1. Pick the version: `MAJOR.MINOR.PATCH`, optionally followed by `a`, `b` or
    `rc` and a number (`0.2.0`, `0.2.0rc1`). `0.2.0-rc1` is refused because
    setuptools rewrites it to `0.2.0rc1` inside the wheel.
-2. Set `VERSION` in `core/kernel/__init__.py` and `version` in
-   `core/kernel/setup.py` to it.
+2. Run `python scripts/release.py set-version X.Y.Z`. It writes the version to
+   `core/kernel/__init__.py`, `core/kernel/setup.py` and the version text of
+   `docs/assets/banner-dark.svg` and `docs/assets/banner-light.svg` (`v` plus
+   the version), and changes nothing else. `tests/test_banner.py` and
+   `release.py check` refuse a banner that does not match.
 3. In `CHANGELOG.md`, move the `[Unreleased]` entries under a new
    `## [X.Y.Z] - YYYY-MM-DD` heading. That section becomes the release notes
    and cannot be empty.
@@ -27,9 +30,9 @@ makes the release, not a laptop.
 side; build and attest starts only when both pass, and publish release after
 it:
 
-1. **verify tag**: the tag equals `v` plus the version in both version files,
-   `CHANGELOG.md` has a section for it, and the tagged commit is on the default
-   branch.
+1. **verify tag**: the tag equals `v` plus the version in both version files
+   and in both banners, `CHANGELOG.md` has a section for it, and the tagged
+   commit is on the default branch.
 2. **ci**: the full CI workflow.
 3. **build and attest**: `make build`, then `make smoke` on the wheel. The wheel
    must match, byte for byte, the one the CI build job made on another runner.
